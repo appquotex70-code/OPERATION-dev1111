@@ -10,7 +10,10 @@ from app.database import BANGLADESH_TIMEZONE, get_tt_tracking_summary
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BOT_ROOT = Path(__file__).resolve().parents[1]
-TRACKER_TEMPLATE = PROJECT_ROOT / "TT Traker .xlsx"
+TRACKER_TEMPLATE = Path(
+    os.getenv("TT_TRACKER_TEMPLATE_PATH", "").strip()
+    or PROJECT_ROOT / "TT Traker .xlsx"
+)
 
 
 def _report_directory() -> Path:

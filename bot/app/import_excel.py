@@ -1,4 +1,5 @@
 import argparse
+import os
 import re
 from io import BytesIO
 from pathlib import Path
@@ -124,8 +125,9 @@ def import_sites(workbook_path: Path) -> int:
 def ensure_site_area_data_loaded(workbook_path: Path | None = None) -> int:
     """প্রথম bot startup-এ site workbook-এর district/thana DB-তে লোড করুন।"""
     initialize_database()
-    source = workbook_path or (
-        Path(__file__).resolve().parents[2] / "ON AIR SITES DETAILS _250630.xlsx"
+    source = workbook_path or Path(
+        os.getenv("SITE_WORKBOOK_PATH", "").strip()
+        or Path(__file__).resolve().parents[2] / "ON AIR SITES DETAILS _250630.xlsx"
     )
     if not source.is_file():
         return 0
