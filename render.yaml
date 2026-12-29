@@ -1,0 +1,29 @@
+services:
+  - type: worker
+    name: operation
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeployTrigger: commit
+    disk:
+      name: operation-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: EMPLOYEE_PASSWORD
+        sync: false
+      - key: MASTER_ADMIN_PASSWORD
+        sync: false
+      - key: DATABASE_PATH
+        value: /var/data/operation.db
+      - key: WHATSAPP_SESSION_DIR
+        value: /var/data/whatsapp-session
+      - key: WHATSAPP_GROUP_ID
+        value: ""
+      - key: PYTHON_EXECUTABLE
+        value: /opt/venv/bin/python
