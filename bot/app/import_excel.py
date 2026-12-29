@@ -62,6 +62,8 @@ def import_sites(workbook_path: Path) -> int:
         latitude_column = column("LAT", "Latitude")
         longitude_column = column("LONG", "Longitude")
         office_column = column("O&M Office")
+        district_column = column("District")
+        thana_column = column("Thana")
 
         if not code_columns or latitude_column is None or longitude_column is None:
             raise ValueError("Sites tab-এ site code/latitude/longitude কলাম পাওয়া যায়নি।")
@@ -73,6 +75,8 @@ def import_sites(workbook_path: Path) -> int:
             latitude = parse_coordinate(row[latitude_column])
             longitude = parse_coordinate(row[longitude_column])
             office = row[office_column] if office_column is not None else None
+            district = row[district_column] if district_column is not None else None
+            thana = row[thana_column] if thana_column is not None else None
             if latitude is None or longitude is None:
                 continue
             for index in code_columns:
@@ -88,6 +92,8 @@ def import_sites(workbook_path: Path) -> int:
                     latitude,
                     longitude,
                     str(office).strip() if office else None,
+                    str(district).strip() if district else None,
+                    str(thana).strip() if thana else None,
                     sheet.title,
                 )
     finally:
@@ -97,19 +103,42 @@ def import_sites(workbook_path: Path) -> int:
         connection.executemany(
             """
             INSERT INTO sites
-                (site_code, site_name, address, latitude, longitude, office, source_sheet)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (site_code, site_name, address, latitude, longitude, office,
+                 district, thana, source_sheet)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(site_code) DO UPDATE SET
                 site_name = excluded.site_name,
                 address = excluded.address,
                 latitude = excluded.latitude,
                 longitude = excluded.longitude,
                 office = excluded.office,
+                district = excluded.district,
+                thana = excluded.thana,
                 source_sheet = excluded.source_sheet
             """,
             records.values(),
         )
     return len(records)
+
+
+def ensure_site_area_data_loaded(workbook_path: Path | None = None) -> int:
+    """প্রথম bot startup-এ site workbook-এর district/thana DB-তে লোড করুন।"""
+    initialize_database()
+    source = workbook_path or (
+        Path(__file__).resolve().parents[2] / "ON AIR SITES DETAILS _250630.xlsx"
+    )
+    if not source.is_file():
+        return 0
+    with connect() as connection:
+        metadata_count = connection.execute(
+            """
+            SELECT COUNT(*) FROM sites
+            WHERE COALESCE(district, '') <> '' OR COALESCE(thana, '') <> ''
+            """
+        ).fetchone()[0]
+    if metadata_count:
+        return 0
+    return import_sites(source)
 
 
 KEY_COLUMNS = {

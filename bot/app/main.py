@@ -1,27 +1,34 @@
 import asyncio
+import json
 import logging
 import math
+import os
 import re
 import secrets
 import sqlite3
 import tempfile
 import unicodedata
+from datetime import date, datetime, timezone
 from io import BytesIO
-from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import BadZipFile
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
-from aiogram.filters import CommandStart
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.methods import DeleteMessage, EditMessageText, SendMessage
+from aiogram.methods import DeleteMessage, EditMessageText, SendMessage, SendPhoto
 from aiogram.types import (
     BufferedInputFile,
+    BotCommand,
     CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -31,27 +38,45 @@ from pydantic import BaseModel
 
 from app.config import Settings, load_settings, update_password
 from app.database import (
+    BANGLADESH_TIMEZONE,
     add_employee,
     assign_tt,
     dashboard_status_counts,
+    get_active_employees,
     get_active_tts,
     get_employee,
+    get_employee_attendance,
     get_live_employees,
     get_office_location,
     get_site,
     get_site_keys,
+    get_today_attendance,
     get_today_tasks,
+    get_today_tts,
+    get_tt_site_history,
+    get_tt_tracking_summary,
+    get_user_language,
     initialize_database,
+    normalize_tracking_site_code,
     remove_employee,
+    record_attendance,
+    create_manual_tt,
     register_admin_notification_chat,
-    set_office_location,
+    save_manual_site_key,
+    save_site,
     set_employee_photo,
+    set_office_location,
+    set_user_language,
     update_employee_profile,
+    update_site_key,
 )
-from app.import_excel import import_keys, import_sites
+from app.import_excel import ensure_site_area_data_loaded, import_keys, import_sites
 from app.keyboards import (
     admin_keyboard,
+    attendance_employee_keyboard,
+    attendance_keyboard,
     employee_list_keyboard,
+    employee_keyboard,
     employee_management_keyboard,
     excel_type_keyboard,
     home_keyboard,
@@ -59,7 +84,16 @@ from app.keyboards import (
     normal_admin_keyboard,
     password_target_keyboard,
     tt_list_keyboard,
+    tt_keyboard,
+    language_keyboard,
+    site_detail_keyboard,
+    key_management_keyboard,
+    site_management_keyboard,
+    site_edit_fields_keyboard,
+    key_edit_fields_keyboard,
 )
+from app.whatsapp_qr import load_whatsapp_qr
+from app.tt_reporting import generate_tt_export, generate_tt_tracker
 
 
 class LoginFlow(StatesGroup):
@@ -79,6 +113,34 @@ class MasterFlow(StatesGroup):
     waiting_for_office_location = State()
 
 
+class SiteManagementFlow(StatesGroup):
+    waiting_for_site_code = State()
+    waiting_for_site_name = State()
+    waiting_for_site_address = State()
+    waiting_for_site_coordinates = State()
+    waiting_for_edit_code = State()
+    waiting_for_edit_field = State()
+    waiting_for_edit_value = State()
+
+
+class KeyManagementFlow(StatesGroup):
+    waiting_for_site_code = State()
+    waiting_for_location = State()
+    waiting_for_power = State()
+    waiting_for_edit_code = State()
+    waiting_for_edit_field = State()
+    waiting_for_edit_value = State()
+
+
+class AttendanceFlow(StatesGroup):
+    waiting_for_employee = State()
+    waiting_for_group_id = State()
+
+
+class EmployeeFlow(StatesGroup):
+    waiting_for_employee_id = State()
+
+
 class EmployeeManagementFlow(StatesGroup):
     waiting_for_new_employee = State()
     waiting_for_employee_to_remove = State()
@@ -90,6 +152,14 @@ class EmployeeManagementFlow(StatesGroup):
 class TTAssignmentFlow(StatesGroup):
     waiting_for_employee_id = State()
     waiting_for_eta = State()
+
+
+class TTTrackerFlow(StatesGroup):
+    waiting_for_site_code = State()
+    waiting_for_manual_site_code = State()
+    waiting_for_manual_time = State()
+    waiting_for_manual_caller = State()
+    waiting_for_manual_issue = State()
 
 
 def has_role(user_id: int, role: str, authenticated_roles: dict[int, set[str]]) -> bool:
@@ -132,6 +202,28 @@ def haversine_km(
     return 6371.0 * 2 * math.atan2(math.sqrt(value), math.sqrt(1 - value))
 
 
+def extract_site_queries(text: str) -> list[str]:
+    """CTG codes বা শুধু সংখ্যা থেকে অনন্য সাইট তালিকা তৈরি করুন."""
+    values: list[str] = []
+    for token in re.split(r"[,\n;]+", text or ""):
+        token = token.strip()
+        if not token:
+            continue
+        for part in re.split(r"\s+", token):
+            part = part.strip()
+            if not part:
+                continue
+            match = re.search(r"(?:CTG[_\-\s]*[XYZMSB]?[_\-\s]*)(\d+)|(\d+)", part, re.I)
+            if not match:
+                continue
+            digits = match.group(1) or match.group(2)
+            number = str(int(digits))
+            code = f"CTG{number}"
+            if code not in values:
+                values.append(code)
+    return values
+
+
 def decorate_bot_text(text: str) -> str:
     first_character = text.lstrip()[:1]
     if first_character and unicodedata.category(first_character).startswith("S"):
@@ -139,11 +231,17 @@ def decorate_bot_text(text: str) -> str:
     return f"ℹ️ {text}"
 
 
+def format_attendance_time(value: str) -> str:
+    timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return timestamp.astimezone(BANGLADESH_TIMEZONE).strftime("%Y-%m-%d %H:%M")
+
+
 class ScreenReplacementMiddleware(BaseRequestMiddleware):
     """প্রতি chat-এ text screen আগের bot message edit করে দেখান।"""
 
-    def __init__(self) -> None:
+    def __init__(self, cleanup: "ChatCleanupMiddleware | None" = None) -> None:
         self._screens: dict[tuple[int, int | None], tuple[Message, str | None, str]] = {}
+        self.cleanup = cleanup
 
     @staticmethod
     def _markup_details(markup: BaseModel | None) -> tuple[str | None, str]:
@@ -158,7 +256,61 @@ class ScreenReplacementMiddleware(BaseRequestMiddleware):
             return signature, "remove"
         return signature, "other"
 
+    @staticmethod
+    def _with_navigation(markup):
+        back_home = [
+            InlineKeyboardButton(text="⬅️ Back", callback_data="back"),
+            InlineKeyboardButton(text="🏠 Home", callback_data="home"),
+        ]
+        if isinstance(markup, InlineKeyboardMarkup):
+            rows = [
+                [
+                    button
+                    for button in row
+                    if button.callback_data not in {"back", "home"}
+                ]
+                for row in markup.inline_keyboard
+            ]
+            rows = [row for row in rows if row]
+            rows.append(back_home)
+            return InlineKeyboardMarkup(inline_keyboard=rows)
+
+        if isinstance(markup, ReplyKeyboardMarkup):
+            rows = [
+                [
+                    button
+                    for button in row
+                    if button.text not in {"⬅️ Back", "🏠 Home"}
+                ]
+                for row in markup.keyboard
+            ]
+            rows = [row for row in rows if row]
+        else:
+            rows = []
+        rows.append(
+            [KeyboardButton(text="⬅️ Back"), KeyboardButton(text="🏠 Home")]
+        )
+        return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
     async def __call__(self, make_request, bot, method):
+        if (
+            isinstance(method, (SendMessage, SendPhoto))
+            and isinstance(method.chat_id, int)
+            and method.chat_id > 0
+        ):
+            method = method.model_copy(
+                update={"reply_markup": self._with_navigation(method.reply_markup)}
+            )
+        if (
+            isinstance(method, SendPhoto)
+            and isinstance(method.chat_id, int)
+            and method.chat_id > 0
+        ):
+            result = await make_request(bot, method)
+            if isinstance(result, Message) and self.cleanup:
+                key = (method.chat_id, method.message_thread_id)
+                self.cleanup.record_bot_message(key, result.message_id)
+            return result
         if (
             not isinstance(method, SendMessage)
             or not isinstance(method.chat_id, int)
@@ -220,6 +372,8 @@ class ScreenReplacementMiddleware(BaseRequestMiddleware):
                             new_signature or previous_signature,
                             new_kind if new_kind != "none" else previous_kind,
                         )
+                        if self.cleanup:
+                            self.cleanup.record_bot_message(screen_key, result.message_id)
                     return result
             else:
                 try:
@@ -236,21 +390,544 @@ class ScreenReplacementMiddleware(BaseRequestMiddleware):
         result = await make_request(bot, decorated_method)
         if isinstance(result, Message):
             self._screens[screen_key] = (result, new_signature, new_kind)
+            if self.cleanup:
+                self.cleanup.record_bot_message(screen_key, result.message_id)
         return result
 
 
+class ChatCleanupMiddleware(BaseMiddleware):
+    """প্রতি interaction-এর শেষ user/bot message pair ছাড়া আগের pair মুছে রাখে।"""
+
+    def __init__(self) -> None:
+        self._pairs: dict[
+            tuple[int, int | None],
+            tuple[int | None, list[int]],
+        ] = {}
+
+    @staticmethod
+    def _key(chat_id: int, thread_id: int | None) -> tuple[int, int | None]:
+        return (chat_id, thread_id)
+
+    async def _delete_message(self, bot: Bot, chat_id: int, message_id: int) -> None:
+        try:
+            await bot(DeleteMessage(chat_id=chat_id, message_id=message_id))
+        except TelegramBadRequest:
+            return
+
+    async def __call__(self, handler, event, data):
+        bot: Bot = data["bot"]
+        if isinstance(event, Message):
+            chat_id = event.chat.id
+            thread_id = event.message_thread_id
+            key = self._key(chat_id, thread_id)
+            previous_user_id, previous_bot_ids = self._pairs.get(key, (None, []))
+            if previous_user_id is not None:
+                await self._delete_message(bot, chat_id, previous_user_id)
+            for bot_message_id in dict.fromkeys(previous_bot_ids):
+                await self._delete_message(bot, chat_id, bot_message_id)
+            self._pairs[key] = (event.message_id, [])
+        elif isinstance(event, CallbackQuery) and event.message:
+            chat_id = event.message.chat.id
+            thread_id = event.message.message_thread_id
+            key = self._key(chat_id, thread_id)
+            previous_user_id, previous_bot_ids = self._pairs.get(key, (None, []))
+            if previous_user_id is not None:
+                await self._delete_message(bot, chat_id, previous_user_id)
+            for bot_message_id in dict.fromkeys(previous_bot_ids):
+                await self._delete_message(bot, chat_id, bot_message_id)
+            self._pairs[key] = (None, [])
+        return await handler(event, data)
+
+    def record_bot_message(
+        self,
+        key: tuple[int, int | None],
+        message_id: int,
+    ) -> None:
+        user_id, bot_ids = self._pairs.get(key, (None, []))
+        if message_id not in bot_ids:
+            bot_ids.append(message_id)
+        self._pairs[key] = (user_id, bot_ids)
+
+    async def delete_password_message(self, bot: Bot, message: Message) -> None:
+        await self._delete_message(bot, message.chat.id, message.message_id)
+        key = self._key(message.chat.id, message.message_thread_id)
+        _, bot_ids = self._pairs.get(key, (None, []))
+        self._pairs[key] = (None, bot_ids)
+
+
 async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     settings = load_settings()
     initialize_database()
+    imported_site_count = ensure_site_area_data_loaded()
+    if imported_site_count:
+        logging.info("Site area metadata imported: %s site records.", imported_site_count)
     logging.info("OPERATION Telegram bot database ready; starting polling.")
     bot = Bot(token=settings.bot_token)
-    bot.session.middleware(ScreenReplacementMiddleware())
+    status_bot = Bot(token=settings.bot_token)
     dispatcher = Dispatcher()
+    cleanup = ChatCleanupMiddleware()
+    bot.session.middleware(ScreenReplacementMiddleware(cleanup))
+    dispatcher.message.middleware(cleanup)
+    dispatcher.callback_query.middleware(cleanup)
     authenticated_roles: dict[int, set[str]] = {}
+    menu_stacks: dict[int, list[str]] = {}
+    tt_status_tasks: dict[int, asyncio.Task] = {}
+    tt_status_messages: dict[int, tuple[int, int]] = {}
+
+    menu_details = {
+        "home": ("OPERATION — Home", home_keyboard),
+        "admin": ("Admin menu", admin_keyboard),
+        "employee": ("Employee Menu", employee_keyboard),
+        "master": ("Master Admin", master_admin_keyboard),
+        "normal_admin": ("Normal Admin", normal_admin_keyboard),
+        "site_management": ("সাইট কোড পরিচালনা", site_management_keyboard),
+        "key_management": ("চাবি পরিচালনা", key_management_keyboard),
+        "attendance": ("Attendance", attendance_keyboard),
+        "tt": ("TT Tracker", tt_keyboard),
+        "employee_management": ("Employee পরিচালনা", employee_management_keyboard),
+        "language": ("ভাষা নির্বাচন করুন / Choose language:", language_keyboard),
+    }
+
+    def remember_menu(user_id: int, menu: str) -> None:
+        stack = menu_stacks.setdefault(user_id, ["home"])
+        if not stack or stack[-1] != menu:
+            stack.append(menu)
+
+    def remember_detail_screen(user_id: int, parent_menu: str) -> None:
+        menu_stacks.setdefault(user_id, ["home"]).append(parent_menu)
+
+    async def render_tt_status() -> str:
+        today = datetime.now(BANGLADESH_TIMEZONE).date().isoformat()
+        summary = await asyncio.to_thread(get_tt_tracking_summary, today)
+        area_lines = [
+            f"• {area}: {count}" for area, count in summary["areas"].items()
+        ]
+        chattogram_bl = sum(
+            1
+            for record in summary["records"]
+            if record["source_group_role"] == "bl"
+            and record["area"] == "Chattogram"
+        )
+        return (
+            f"📡 TT Live Status · {today}\n"
+            f"মোট TT: {summary['total']}\n"
+            f"Sending receive: {summary['sending']}\n"
+            f"TT-র সাথে Sending মিলে: {summary['matched_sending']}\n"
+            f"Pending / অসম্পন্ন: {summary['pending']}\n"
+            f"সম্পন্ন: {summary['completed']}\n"
+            f"BL Chattogram: {chattogram_bl}\n\n"
+            "Area অনুযায়ী:\n"
+            + ("\n".join(area_lines[:12]) if area_lines else "• কোনো TT নেই")
+            + "\n\nপ্রতি ১৫ সেকেন্ডে স্বয়ংক্রিয়ভাবে আপডেট হবে। /ttstop দিয়ে বন্ধ করুন।"
+        )
+
+    async def start_tt_status(message: Message) -> None:
+        user_id = message.from_user.id
+        await stop_tt_status(user_id)
+        chat_id = message.chat.id
+        sent = await status_bot.send_message(
+            chat_id,
+            await render_tt_status(),
+            reply_markup=home_keyboard(),
+        )
+        tt_status_messages[user_id] = (chat_id, sent.message_id)
+
+        async def refresh_status() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(15)
+                    try:
+                        await status_bot.edit_message_text(
+                            await render_tt_status(),
+                            chat_id=chat_id,
+                            message_id=sent.message_id,
+                        )
+                    except TelegramBadRequest as error:
+                        if "message is not modified" in str(error).lower():
+                            continue
+                        logging.exception("Could not refresh Telegram TT live status.")
+                        tt_status_messages.pop(user_id, None)
+                        return
+                    except TelegramAPIError:
+                        logging.exception("Telegram TT live-status update failed.")
+            finally:
+                if tt_status_tasks.get(user_id) is asyncio.current_task():
+                    tt_status_tasks.pop(user_id, None)
+
+        tt_status_tasks[user_id] = asyncio.create_task(refresh_status())
+
+    async def stop_tt_status(user_id: int) -> None:
+        task = tt_status_tasks.pop(user_id, None)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        status_message = tt_status_messages.pop(user_id, None)
+        if status_message:
+            try:
+                await status_bot.delete_message(*status_message)
+            except TelegramBadRequest as error:
+                if "message to delete not found" not in str(error).lower():
+                    logging.exception("Could not delete Telegram TT live status.")
+
+    def is_valid_tt_site_code(value: str) -> bool:
+        compact = re.sub(r"[\s_-]", "", value.upper())
+        return bool(re.fullmatch(r"(?:CTG[A-Z]*\d+|CG[A-Z]+\d+)", compact))
+
+    async def begin_tt_site_search(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await state.set_state(TTTrackerFlow.waiting_for_site_code)
+        await message.answer(
+            "সাইট কোড লিখুন, যেমন CTG715:",
+            reply_markup=tt_keyboard(),
+        )
+
+    async def begin_manual_tt(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await state.set_state(TTTrackerFlow.waiting_for_manual_site_code)
+        await message.answer(
+            "TT-র সাইট কোড লিখুন, যেমন CTG715:",
+            reply_markup=tt_keyboard(),
+        )
+
+    async def download_tt_tracker(
+        message: Message,
+        command_args: str | None = None,
+    ) -> None:
+        if not message.from_user or not has_role(
+            message.from_user.id, "admin", authenticated_roles
+        ):
+            await message.answer("Admin প্রবেশ প্রয়োজন।", reply_markup=home_keyboard())
+            return
+        if message.chat.type != "private":
+            await message.answer("TT Tracker শুধু private chat-এ ডাউনলোড করুন.")
+            return
+        try:
+            report_date = (
+                    date.fromisoformat(command_args.strip())
+                    if command_args and command_args.strip()
+                    else datetime.now(BANGLADESH_TIMEZONE).date()
+            )
+            report_path = await asyncio.to_thread(generate_tt_tracker, report_date)
+        except ValueError:
+            await message.answer(
+                    "তারিখ YYYY-MM-DD ফরম্যাটে দিন, যেমন /ttdownload 2025-06-30",
+                    reply_markup=tt_keyboard(),
+            )
+            return
+        except (OSError, sqlite3.Error, InvalidFileException, BadZipFile):
+            logging.exception("TT Tracker download could not be generated.")
+            await message.answer(
+                    "TT Tracker তৈরি হয়নি। মূল TT Tracker Excel ফাইলটি আছে কি না যাচাই করুন।",
+                    reply_markup=tt_keyboard(),
+            )
+            return
+        await message.answer_document(
+            FSInputFile(report_path),
+            caption=f"📥 TT Tracker · {report_date.isoformat()}",
+            reply_markup=tt_keyboard(),
+        )
+
+    async def show_tt_site_history(message: Message, site_code: str) -> None:
+        requested_code = re.sub(r"[\s_-]", "", site_code.upper())
+        if not is_valid_tt_site_code(site_code):
+            await message.answer(
+                    "সাইট কোড সঠিক নয়। যেমন CTG715 বা CGHTZ03 লিখুন:",
+                    reply_markup=tt_keyboard(),
+            )
+            return
+        code = normalize_tracking_site_code(requested_code)
+        today = datetime.now(BANGLADESH_TIMEZONE).date().isoformat()
+        try:
+            tickets, messages = await asyncio.to_thread(
+                get_tt_site_history, code, today
+            )
+        except sqlite3.Error:
+            logging.exception("Could not look up TT site history.")
+            await message.answer(
+                "সাইটের TT history লোড হয়নি। ডাটাবেস সংযোগ যাচাই করুন।",
+                reply_markup=tt_keyboard(),
+            )
+            return
+        lines = [f"🔍 {code} · {today}"]
+        if tickets:
+            lines.append("\nTT / কাজ:")
+            for ticket in tickets:
+                    lines.append(
+                        f"\n• TT#{ticket['tt_id']} · "
+                        f"আসছে {format_attendance_time(ticket['received_at'])}"
+                        f"\n  প্রেরক: {ticket['sender_name'] or ticket['source_sender_id'] or 'তথ্য নেই'}"
+                        f"\n  গ্রুপ/উৎস: {ticket['source_group_name'] or ticket['source_group_role']}"
+                        f"\n  receive: "
+                        f"{format_attendance_time(ticket['sending_at']) if ticket['sending_at'] else 'অপেক্ষায়'}"
+                        f"{' · ' + (ticket['received_by'] or 'প্রেরক অজানা') if ticket['sending_at'] else ''}"
+                        f"{' · ' + str(ticket['sending_minutes']) + ' মিনিট' if ticket['sending_minutes'] is not None else ''}"
+                        f"\n  কর্মী: {ticket['employee_name'] or ticket['activity_employee_name'] or 'তথ্য নেই'}"
+                        f"\n  পৌঁছেছে: {format_attendance_time(ticket['arrival_at']) if ticket['arrival_at'] else 'তথ্য নেই'}"
+                        f"\n  কাজ: {ticket['activity'] or ticket['issue'] or 'তথ্য নেই'}"
+                        f"\n  অবস্থা: {'✅ শেষ' if ticket['completed_at'] else '⏳ অসম্পন্ন'}"
+                        f"{' · ' + format_attendance_time(ticket['completed_at']) if ticket['completed_at'] else ''}"
+                        f"{' · ' + str(ticket['completion_minutes']) + ' মিনিটে' if ticket['completion_minutes'] is not None else ''}"
+                    )
+        if messages:
+            lines.append("\nWhatsApp মেসেজ:")
+            for item in messages[:15]:
+                    lines.append(
+                        f"\n• {format_attendance_time(item['received_at'])} · "
+                        f"{item['source_group_name'] or item['source_group_role']}"
+                        f"\n  {item['sender_name'] or item['source_sender_id']}: "
+                        f"{item['message_text'][:500]}"
+                    )
+        if not tickets and not messages:
+            lines.append("\nআজ এই সাইটের কোনো TT বা রিপোর্ট পাওয়া যায়নি।")
+        remember_detail_screen(message.from_user.id, "tt")
+        await message.answer("\n".join(lines), reply_markup=tt_keyboard())
+
+    async def send_menu(message: Message, menu: str) -> None:
+        title, keyboard_factory = menu_details[menu]
+        remember_menu(message.from_user.id, menu)
+        await message.answer(title, reply_markup=keyboard_factory())
+
+    async def request_employee_id(message: Message, state: FSMContext) -> None:
+        await state.set_state(EmployeeFlow.waiting_for_employee_id)
+        await message.answer("আপনার Employee ID লিখুন:")
+
+    async def go_home_screen(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        menu_stacks[message.from_user.id] = ["home"]
+        await message.answer("OPERATION — Home", reply_markup=home_keyboard())
+
+    async def go_back_screen(message: Message, state: FSMContext) -> None:
+        current_state = await state.get_state()
+        stack = menu_stacks.setdefault(message.from_user.id, ["home"])
+        if current_state is None and len(stack) > 1:
+            stack.pop()
+        await state.clear()
+        menu = stack[-1] if stack else "home"
+        await send_menu(message, menu)
+
+    async def open_admin_destination(
+        message: Message,
+        state: FSMContext,
+        target: str,
+        command_args: str | None = None,
+    ) -> None:
+        await state.clear()
+        if target == "site":
+            await state.set_state(SiteLookup.waiting_for_site_code)
+            await state.update_data(lookup_type="site")
+            await message.answer("সাইট কোড লিখুন, যেমন CTG0715:")
+        elif target == "key":
+            await state.set_state(SiteLookup.waiting_for_site_code)
+            await state.update_data(lookup_type="keys")
+            await message.answer("যে সাইটের চাবি দেখতে চান, সেই সাইট কোড লিখুন:")
+        elif target == "tt":
+            await send_menu(message, "tt")
+        elif target == "ttsite":
+            await begin_tt_site_search(message, state)
+        elif target == "ttmanual":
+            await begin_manual_tt(message, state)
+        elif target == "ttdownload":
+            await download_tt_tracker(message, command_args)
+        elif target == "attendance":
+            await send_menu(message, "attendance")
+        elif target == "ttstatus":
+            if message.chat.type != "private":
+                await message.answer("TT live status শুধু private chat-এ দেখানো যাবে।")
+                return
+            await start_tt_status(message)
+        elif target == "ttstop":
+            await stop_tt_status(message.from_user.id)
+            await message.answer("TT live status বন্ধ করা হয়েছে।")
+        elif target == "ttexport":
+            date_input = message.text if command_args is None else command_args
+            raw_date = (date_input or "").split(maxsplit=1)
+            try:
+                report_date = (
+                    date.fromisoformat(raw_date[1].strip())
+                    if len(raw_date) > 1
+                    else datetime.now(BANGLADESH_TIMEZONE).date()
+                )
+            except ValueError:
+                await message.answer(
+                    "তারিখ YYYY-MM-DD ফরম্যাটে দিন। উদাহরণ: /ttexport 2025-06-30"
+                )
+                return
+            try:
+                report_path = await asyncio.to_thread(generate_tt_export, report_date)
+            except (OSError, sqlite3.Error, InvalidFileException, BadZipFile):
+                logging.exception("TT Excel export could not be generated.")
+                await message.answer(
+                    "TT Excel রিপোর্ট তৈরি হয়নি। Template ও ডাটাবেসের ফাইল access যাচাই করুন।"
+                )
+                return
+            await message.answer_document(
+                FSInputFile(report_path),
+                caption=(
+                    f"📊 {report_date.isoformat()} · 07:00–17:00 TT রিপোর্ট"
+                ),
+                reply_markup=home_keyboard(),
+            )
+
+    async def open_master_action(
+        message: Message,
+        state: FSMContext,
+        action: str,
+    ) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await message.answer(
+                "Master Admin প্রবেশ প্রয়োজন.",
+                reply_markup=master_admin_keyboard(),
+            )
+            return
+        await state.clear()
+        if action == "sitecodeadd":
+            await state.set_state(SiteManagementFlow.waiting_for_site_code)
+            await message.answer("সাইট কোড লিখুন, যেমন CTG715:")
+        elif action == "sitecodeedit":
+            await state.set_state(SiteManagementFlow.waiting_for_edit_code)
+            await message.answer("যে সাইট কোড এডিট করবেন সেটি লিখুন:")
+        elif action == "keyadd":
+            await state.set_state(KeyManagementFlow.waiting_for_site_code)
+            await message.answer("চাবির সাইট কোড লিখুন:")
+        elif action == "keyedit":
+            await state.set_state(KeyManagementFlow.waiting_for_edit_code)
+            await message.answer("যে সাইটের চাবি এডিট করবেন তার সাইট কোড লিখুন:")
+        elif action == "passwordchange":
+            await state.set_state(MasterFlow.waiting_for_password_target)
+            await message.answer(
+                "কোন পাসওয়ার্ড পরিবর্তন করবেন?",
+                reply_markup=password_target_keyboard(),
+            )
+        elif action == "excelupload":
+            await state.set_state(MasterFlow.waiting_for_excel_type)
+            await message.answer(
+                "কোন ধরনের Excel আপলোড করবেন?",
+                reply_markup=excel_type_keyboard(),
+            )
+        elif action == "whatsappconnect":
+            await show_whatsapp_qr(message)
+
+    async def route_command(message: Message, state: FSMContext) -> None:
+        command = (message.text or "").split(maxsplit=1)[0].split("@")[0].lstrip("/").lower()
+        if command == "start":
+            await state.clear()
+            menu_stacks[message.from_user.id] = ["home"]
+            on_duty, open_tts, problem_employees = dashboard_status_counts()
+            await message.answer(
+                "🟢 OPERATION · SYSTEM STATUS\n"
+                f"🟢 অন ডিউটি: {on_duty}\n"
+                f"📋 চালু TT: {open_tts}\n"
+                f"🔴 সমস্যা আছে: {problem_employees}\n\n"
+                "প্রবেশের ধরন নির্বাচন করুন:",
+                reply_markup=home_keyboard(),
+            )
+        elif command == "home":
+            await go_home_screen(message, state)
+        elif command == "back":
+            await go_back_screen(message, state)
+        elif command == "language":
+            await state.clear()
+            await send_menu(message, "language")
+        elif command in {
+            "admin", "employee", "site", "key", "tt", "ttsite",
+            "ttmanual", "ttdownload",
+        }:
+            await state.clear()
+            role = "employee" if command == "employee" else "admin"
+            await state.set_state(LoginFlow.waiting_for_role_password)
+            await state.update_data(
+                role=role,
+                pending_command=(
+                    command
+                    if command in {
+                        "site", "key", "tt", "ttsite", "ttmanual", "ttdownload"
+                    }
+                    else None
+                ),
+                pending_command_args=(
+                    " ".join((message.text or "").split()[1:])
+                    if command == "ttdownload"
+                    else None
+                ),
+            )
+            await message.answer(
+                "Employee পাসওয়ার্ড লিখুন:"
+                if role == "employee"
+                else "Admin পাসওয়ার্ড লিখুন:"
+            )
+        elif command in {"ttstatus", "ttstop", "ttexport"}:
+            if message.chat.type != "private":
+                await message.answer("এই TT tracking command শুধু private chat-এ ব্যবহার করুন.")
+                return
+            if has_role(message.from_user.id, "admin", authenticated_roles):
+                await open_admin_destination(
+                    message,
+                    state,
+                    command,
+                    command_args=(
+                        " ".join((message.text or "").split()[1:])
+                        if command == "ttexport"
+                        else None
+                    ),
+                )
+                return
+            await state.clear()
+            await state.set_state(LoginFlow.waiting_for_role_password)
+            await state.update_data(
+                role="admin",
+                pending_command=command,
+                pending_command_args=(
+                    " ".join((message.text or "").split()[1:])
+                    if command == "ttexport"
+                    else None
+                ),
+            )
+            await message.answer("Admin পাসওয়ার্ড লিখুন:")
+        elif command == "masteradmin" or command in {
+            "sitecodeadd",
+            "sitecodeedit",
+            "keyadd",
+            "keyedit",
+            "keychange",
+            "passwordchange",
+            "excelupload",
+            "whatsappconnect",
+        }:
+            await state.clear()
+            action = {
+                "sitecodeadd": "sitecodeadd",
+                "sitecodeedit": "sitecodeedit",
+                "keyadd": "keyadd",
+                "keyedit": "keyedit",
+                "keychange": "keyedit",
+                "passwordchange": "passwordchange",
+                "excelupload": "excelupload",
+                "whatsappconnect": "whatsappconnect",
+            }.get(command, "menu")
+            await state.set_state(LoginFlow.waiting_for_master_password)
+            await state.update_data(master_direct=True, master_command=action)
+            await message.answer("Master Admin পাসওয়ার্ড লিখুন:")
+        elif command == "attendance":
+            await state.clear()
+            await send_menu(message, "attendance")
 
     @dispatcher.message(CommandStart())
     async def start(message: Message, state: FSMContext) -> None:
+        logging.info("Received /start command.")
         await state.clear()
+        menu_stacks[message.from_user.id] = ["home"]
+        language = get_user_language(message.from_user.id)
+        if language == "en":
+            await message.answer(
+                "🟢 OPERATION · SYSTEM STATUS\n"
+                "Select login type:",
+                reply_markup=home_keyboard(),
+            )
+            return
         on_duty, open_tts, problem_employees = dashboard_status_counts()
         await message.answer(
             "🟢 OPERATION · SYSTEM STATUS\n"
@@ -261,20 +938,53 @@ async def main() -> None:
             reply_markup=home_keyboard(),
         )
 
+    @dispatcher.message(
+        Command(
+            commands=[
+                "start", "back", "home", "admin", "masteradmin", "employee",
+                "language", "site", "key", "tt", "attendance", "sitecodeadd",
+                "sitecodeedit", "keyadd", "keyedit", "keychange",
+                "passwordchange", "excelupload", "whatsappconnect",
+                "ttstatus", "ttstop", "ttexport", "ttsite", "ttmanual",
+                "ttdownload",
+            ]
+        )
+    )
+    async def slash_command(message: Message, state: FSMContext) -> None:
+        await route_command(message, state)
+
+    @dispatcher.message(F.text == "🌐 Language")
+    async def choose_language(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await message.answer(
+            "ভাষা নির্বাচন করুন / Choose language:",
+            reply_markup=language_keyboard(),
+        )
+
+    @dispatcher.message(F.text.in_({"বাংলা", "English"}))
+    async def save_language(message: Message, state: FSMContext) -> None:
+        language = "en" if message.text == "English" else "bn"
+        set_user_language(message.from_user.id, language)
+        await state.clear()
+        menu_stacks[message.from_user.id] = ["home"]
+        if language == "en":
+            await message.answer(
+                "Language set to English.",
+                reply_markup=home_keyboard(),
+            )
+        else:
+            await message.answer(
+                "ভাষা বাংলায় পরিবর্তন হয়েছে।",
+                reply_markup=home_keyboard(),
+            )
+
     @dispatcher.message(F.text == "🏠 Home")
     async def go_home(message: Message, state: FSMContext) -> None:
-        await state.clear()
-        await message.answer("OPERATION — Home", reply_markup=home_keyboard())
+        await go_home_screen(message, state)
 
     @dispatcher.message(F.text == "⬅️ Back")
     async def go_back(message: Message, state: FSMContext) -> None:
-        await state.clear()
-        if has_role(message.from_user.id, "master_admin", authenticated_roles):
-            await message.answer("Master Admin menu", reply_markup=master_admin_keyboard())
-        elif has_role(message.from_user.id, "admin", authenticated_roles):
-            await message.answer("Admin menu", reply_markup=admin_keyboard())
-        else:
-            await message.answer("OPERATION — Home", reply_markup=home_keyboard())
+        await go_back_screen(message, state)
 
     @dispatcher.message(F.text.in_({"👑 Admin", "👷 Employee"}))
     async def request_role_password(message: Message, state: FSMContext) -> None:
@@ -285,8 +995,11 @@ async def main() -> None:
 
     @dispatcher.message(LoginFlow.waiting_for_role_password)
     async def verify_role_password(message: Message, state: FSMContext) -> None:
+        await cleanup.delete_password_message(bot, message)
         data = await state.get_data()
         role = data.get("role")
+        pending_command = data.get("pending_command")
+        pending_command_args = data.get("pending_command_args")
         expected = (
             settings.admin_password
             if role == "admin"
@@ -311,13 +1024,77 @@ async def main() -> None:
                     message.from_user.id,
                     message.chat.id,
                 )
-            await message.answer("Admin প্রবেশ সফল।", reply_markup=admin_keyboard())
+            if pending_command:
+                await open_admin_destination(
+                    message,
+                    state,
+                    pending_command,
+                    command_args=pending_command_args,
+                )
+                return
+            await send_menu(message, "admin")
         else:
             authenticated_roles.setdefault(message.from_user.id, set()).add("employee")
+            await request_employee_id(message, state)
+
+    @dispatcher.message(EmployeeFlow.waiting_for_employee_id)
+    async def show_employee_profile_by_id(
+        message: Message,
+        state: FSMContext,
+    ) -> None:
+        if not has_role(message.from_user.id, "employee", authenticated_roles):
+            await state.clear()
             await message.answer(
-                "Employee প্রবেশ সফল। Employee স্ক্রিন সার্ভার সংযোগের পর চালু হবে।",
+                "Employee password দিয়ে প্রবেশ করুন।",
                 reply_markup=home_keyboard(),
             )
+            return
+        employee_id = (message.text or "").strip()
+        employee = get_employee(employee_id)
+        if employee is None:
+            await message.answer("এই Employee ID পাওয়া যায়নি। আবার ID লিখুন:")
+            return
+
+        today = datetime.now(BANGLADESH_TIMEZONE).date().isoformat()
+        attendance = get_employee_attendance(employee["employee_id"])
+        today_attendance = next(
+            (row for row in attendance if row["attendance_date"] == today),
+            None,
+        )
+        details = [
+            f"👷 নাম: {employee['full_name']}",
+            f"🪪 Employee ID: {employee['employee_id']}",
+            f"📱 ফোন: {employee['mobile'] or 'তথ্য নেই'}",
+            (
+                f"📋 আজকের Attendance: ✅ আছে · "
+                f"{format_attendance_time(today_attendance['marked_at'])}"
+                if today_attendance
+                else "📋 আজকের Attendance: ❌ নেই"
+            ),
+        ]
+        if attendance:
+            details.append("\nসাম্প্রতিক Attendance:")
+            details.extend(
+                f"• {row['attendance_date']} · "
+                f"{format_attendance_time(row['marked_at'])}"
+                for row in attendance
+            )
+        else:
+            details.append("\nএখনও কোনো Attendance রেকর্ড নেই।")
+
+        if employee["photo"]:
+            await message.answer_photo(
+                BufferedInputFile(
+                    employee["photo"],
+                    filename=f"{employee['employee_id']}-photo.jpg",
+                ),
+                caption=f"{employee['full_name']} · {employee['employee_id']}",
+            )
+        await state.clear()
+        await message.answer(
+            "\n".join(details),
+            reply_markup=employee_keyboard(),
+        )
 
     @dispatcher.message(F.text == "🔐 Master Admin")
     async def request_master_password(message: Message, state: FSMContext) -> None:
@@ -325,11 +1102,15 @@ async def main() -> None:
             await message.answer("আগে Admin হিসেবে প্রবেশ করুন।", reply_markup=home_keyboard())
             return
         await state.set_state(LoginFlow.waiting_for_master_password)
+        await state.update_data(master_direct=False)
         await message.answer("Master Admin পাসওয়ার্ড লিখুন:")
 
     @dispatcher.message(LoginFlow.waiting_for_master_password)
     async def verify_master_password(message: Message, state: FSMContext) -> None:
-        if "admin" not in authenticated_roles.get(message.from_user.id, set()):
+        await cleanup.delete_password_message(bot, message)
+        data = await state.get_data()
+        master_direct = data.get("master_direct", False)
+        if not master_direct and "admin" not in authenticated_roles.get(message.from_user.id, set()):
             await state.clear()
             await message.answer("আগে Admin হিসেবে প্রবেশ করুন।", reply_markup=home_keyboard())
             return
@@ -343,17 +1124,203 @@ async def main() -> None:
 
         await state.clear()
         authenticated_roles.setdefault(message.from_user.id, set()).add("master_admin")
-        await message.answer(
-            "Master Admin",
-            reply_markup=master_admin_keyboard(),
-        )
+        master_command = data.get("master_command", "menu")
+        if master_command == "menu":
+            await send_menu(message, "master")
+        else:
+            await open_master_action(message, state, master_command)
+
+    @dispatcher.message(F.text == "📱 WhatsApp Connect")
+    async def show_whatsapp_qr(message: Message) -> None:
+        if message.chat.type != "private":
+            await message.answer("WhatsApp QR শুধু private chat-এ দেখানো যাবে।")
+            return
+        if not message.from_user or not has_role(
+            message.from_user.id,
+            "master_admin",
+            authenticated_roles,
+        ):
+            await message.answer("WhatsApp QR দেখতে Master Admin প্রবেশ প্রয়োজন।")
+            return
+
+        try:
+            qr_status, qr_path = load_whatsapp_qr()
+        except (OSError, RuntimeError, ValueError):
+            logging.exception("Could not read the WhatsApp pairing QR.")
+            await message.answer(
+                "WhatsApp QR status পড়া যায়নি। Bridge log দেখে আবার চেষ্টা করুন।"
+            )
+            return
+
+        if qr_status == "connected":
+            await message.answer("WhatsApp ইতিমধ্যে connected আছে।")
+        elif qr_status == "logged_out":
+            await message.answer(
+                "WhatsApp session logged out। START.bat দিয়ে bridge চালু করে আবার চেষ্টা করুন।"
+            )
+        elif qr_status == "expired":
+            await message.answer(
+                "এই QR code-এর মেয়াদ শেষ। কিছুক্ষণ অপেক্ষা করে WhatsApp Connect আবার চাপুন।"
+            )
+        elif qr_status == "qr" and qr_path:
+            await message.answer_photo(
+                FSInputFile(qr_path),
+                caption=(
+                    "WhatsApp → Linked devices → Link a device থেকে scan করুন। "
+                    "QR code দ্রুত expire হয়; না হলে WhatsApp Connect আবার চাপুন।"
+                ),
+            )
+        else:
+            await message.answer(
+                "WhatsApp QR এখনো ready নয়। Bridge চালু আছে কিনা দেখুন, "
+                "তারপর কিছুক্ষণ পরে আবার চাপুন।"
+            )
 
     @dispatcher.message(F.text == "🛠 Normal Admin")
     async def show_normal_admin(message: Message) -> None:
         if "admin" not in authenticated_roles.get(message.from_user.id, set()):
             await message.answer("আগে Admin হিসেবে প্রবেশ করুন।", reply_markup=home_keyboard())
             return
-        await message.answer("Normal Admin", reply_markup=normal_admin_keyboard())
+        await send_menu(message, "normal_admin")
+
+    @dispatcher.message(F.text == "📍 সাইট কোড পরিচালনা")
+    async def show_site_management(message: Message) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await message.answer(
+                "Master Admin প্রবেশ প্রয়োজন।",
+                reply_markup=master_admin_keyboard(),
+            )
+            return
+        await send_menu(message, "site_management")
+
+    @dispatcher.message(F.text == "🗝 চাবি পরিচালনা")
+    async def show_key_management(message: Message) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await message.answer(
+                "Master Admin প্রবেশ প্রয়োজন।",
+                reply_markup=master_admin_keyboard(),
+            )
+            return
+        await send_menu(message, "key_management")
+
+    @dispatcher.message(F.text == "📋 Attendance")
+    async def show_attendance_menu(message: Message) -> None:
+        await send_menu(message, "attendance")
+
+    @dispatcher.message(F.text == "✋ ম্যানুয়াল Attendance")
+    async def request_manual_attendance(message: Message, state: FSMContext) -> None:
+        employees = get_active_employees()
+        if not employees:
+            await message.answer("সক্রিয় Employee তালিকা খালি।")
+            return
+        await state.set_state(AttendanceFlow.waiting_for_employee)
+        await message.answer(
+            "কর্মীর নাম বা Employee ID বাছাই/লিখুন:",
+            reply_markup=attendance_employee_keyboard(
+                [(row["employee_id"], row["full_name"]) for row in employees]
+            ),
+        )
+
+    @dispatcher.message(AttendanceFlow.waiting_for_employee)
+    async def save_manual_attendance(message: Message, state: FSMContext) -> None:
+        value = (message.text or "").strip()
+        employees = get_active_employees()
+        employee = next(
+            (
+                row for row in employees
+                if row["employee_id"].casefold() == value.casefold()
+                or row["full_name"].casefold() == value.casefold()
+            ),
+            None,
+        )
+        if employee is None:
+            await message.answer("নাম/ID তালিকায় নেই। আবার বাছাই বা লিখুন:")
+            return
+        created = record_attendance(employee["employee_id"])
+        await state.clear()
+        await message.answer(
+            f"✅ Attendance হইছে: {employee['full_name']}"
+            if created
+            else f"আজকের Attendance আগেই আছে: {employee['full_name']}",
+            reply_markup=attendance_keyboard(),
+        )
+
+    @dispatcher.message(F.text == "👥 Attendance গ্রুপ কানেক্ট")
+    async def request_attendance_group(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await message.answer(
+                "Attendance WhatsApp গ্রুপ সেট করতে Master Admin প্রবেশ প্রয়োজন।",
+                reply_markup=attendance_keyboard(),
+            )
+            return
+        await state.set_state(AttendanceFlow.waiting_for_group_id)
+        await message.answer(
+            "WhatsApp গ্রুপের ID লিখুন (যেমন 120363...@g.us)। "
+            "ID bridge চালুর পর terminal-এ দেখা যায়:"
+        )
+
+    @dispatcher.message(AttendanceFlow.waiting_for_group_id)
+    async def save_attendance_group(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await state.clear()
+            await message.answer("Master Admin প্রবেশ প্রয়োজন।")
+            return
+        group_id = (message.text or "").strip()
+        if not re.fullmatch(r"[\w.-]+@g\.us", group_id):
+            await message.answer("সঠিক WhatsApp group ID লিখুন, যেমন 120363...@g.us:")
+            return
+        database_path = Path(
+            os.getenv("DATABASE_PATH", "").strip() or "data/operation.db"
+        )
+        if not database_path.is_absolute():
+            database_path = Path(__file__).resolve().parents[1] / database_path
+        config_path = database_path.parent / "whatsapp-attendance-group.json"
+        temporary_path = None
+        try:
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=config_path.parent,
+                delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                temporary_file.write(json.dumps({"group_id": group_id}))
+            temporary_path.chmod(0o600)
+            temporary_path.replace(config_path)
+        except OSError as error:
+            logging.exception("Attendance group configuration could not be saved.")
+            await message.answer(f"গ্রুপ সংরক্ষণ করা যায়নি: {error}")
+            return
+        finally:
+            if temporary_path and temporary_path.exists():
+                temporary_path.unlink()
+        await state.clear()
+        await message.answer(
+            f"✅ Attendance WhatsApp গ্রুপ সংরক্ষিত: {group_id}",
+            reply_markup=attendance_keyboard(),
+        )
+
+    @dispatcher.message(F.text == "📊 আজকের Attendance")
+    async def show_today_attendance(message: Message) -> None:
+        present, absent = get_today_attendance()
+        present_lines = [
+            f"✅ {row['full_name']} ({row['employee_id']}) · "
+            f"{format_attendance_time(row['marked_at'])}"
+            for row in present
+        ]
+        absent_lines = [
+            f"❌ {row['full_name']} ({row['employee_id']})"
+            for row in absent
+        ]
+        await message.answer(
+            "📊 আজকের Attendance\n\n"
+            f"উপস্থিত ({len(present)}):\n"
+            + ("\n".join(present_lines) if present_lines else "কেউ Attendance দেয়নি")
+            + f"\n\nঅনুপস্থিত ({len(absent)}):\n"
+            + ("\n".join(absent_lines) if absent_lines else "সবাই উপস্থিত"),
+            reply_markup=attendance_keyboard(),
+        )
 
     @dispatcher.message(F.text == "📍 সাইট")
     async def request_site_code(message: Message, state: FSMContext) -> None:
@@ -372,73 +1339,386 @@ async def main() -> None:
             return
 
         flow_data = await state.get_data()
-        site_code = (message.text or "").strip()
-        if not site_code or len(site_code) > 40:
+        queries = extract_site_queries(message.text or "")
+        if not queries:
             await message.answer(
-                "সাইট কোডটি ঠিক মনে হচ্ছে না। অনুগ্রহ করে আবার লিখুন, যেমন CTG0715:",
+                "সাইট কোডটি ঠিক মনে হচ্ছে না। যেমন: CTG715 অথবা 715",
                 reply_markup=normal_admin_keyboard(),
             )
             return
 
-        await message.answer("⏳ সাইটের তথ্য খোঁজা হচ্ছে...")
         if flow_data.get("lookup_type") == "keys":
-            keys = get_site_keys(site_code)
-            if not keys:
+            await state.clear()
+            found_any = False
+            not_found: list[str] = []
+            for code in queries:
+                keys = get_site_keys(code)
+                if not keys:
+                    not_found.append(code)
+                    continue
+                found_any = True
+                site = get_site(code)
+                place = site["site_name"] if site and site["site_name"] else ""
+                for item in keys:
+                    details = str(item["key_details"] or "").strip()
+                    power_match = re.search(r"APLOY[^,\n]*", details, re.I)
+                    power = power_match.group(0).strip() if power_match else ""
+                    if not power and item["source_sheet"] == "manual":
+                        power = details
+                    location = str(item["board_location"] or "").strip()
+                    lines = [f"🔑 {code}-এর চাবি"]
+                    if location:
+                        lines.append(f"📍 অবস্থান: {location}")
+                    if power:
+                        lines.append(f"⚡ পাওয়ার: {power}")
+                    if place:
+                        lines.append(f"🏠 জায়গা: {place}")
+                    await message.answer(
+                        "\n".join(lines),
+                        reply_markup=normal_admin_keyboard(),
+                    )
+            if not_found:
                 await message.answer(
-                    f"'{site_code}' কোডের চাবির তথ্য পাওয়া যায়নি। কোডটি যাচাই করে আবার দিন:",
+                    "\n".join(f"❌ পাওয়া যায় নাই: {code}" for code in not_found),
                     reply_markup=normal_admin_keyboard(),
                 )
-                return
-
-            await state.clear()
-            key_lines = [
-                f"🗝 সাইট কোড: {site_code}",
-                *[
-                    f"\n• {item['key_details']}"
-                    + (
-                        f"\n  অবস্থান/এলাকা: {item['board_location']}"
-                        if item["board_location"]
-                        else ""
-                    )
-                    + f"\n  উৎস: {item['source_sheet']}"
-                    for item in keys
-                ],
-            ]
-            await message.answer(
-                "\n".join(key_lines),
-                reply_markup=normal_admin_keyboard(),
-            )
-            return
-
-        site = get_site(site_code)
-        if site is None:
-            await message.answer(
-                f"'{site_code}' সাইট কোডটি পাওয়া যায়নি। কোডটি যাচাই করে আবার দিন:",
-                reply_markup=normal_admin_keyboard(),
-            )
             return
 
         await state.clear()
-        map_link = (
-            f"https://www.google.com/maps/search/?api=1&query="
-            f"{site['latitude']},{site['longitude']}"
+        not_found: list[str] = []
+        for code in queries:
+            site = get_site(code)
+            if site is None:
+                not_found.append(code)
+                continue
+            office_location = get_office_location()
+            keys = get_site_keys(code)
+            key_locations = [
+                str(item["board_location"]).strip()
+                for item in keys
+                if item["board_location"]
+            ]
+            key_text = ", ".join(dict.fromkeys(key_locations)) if key_locations else "তথ্য নেই"
+            lines = [
+                f"📍 {code}",
+                f"🏠 জায়গা: {site['site_name'] or 'তথ্য নেই'}",
+                f"🗺 ঠিকানা: {site['address'] or 'তথ্য নেই'}",
+                f"📌 Lat-Long: {site['latitude']:.5f}, {site['longitude']:.5f}",
+                f"🔑 চাবি: {key_text}",
+            ]
+            if office_location:
+                lines.append(
+                    f"📏 অফিস থেকে দূরত্ব: "
+                    f"{haversine_km(*office_location, site['latitude'], site['longitude']):.1f} km"
+                )
+            await message.answer(
+                "\n".join(lines),
+                reply_markup=site_detail_keyboard(code, site["latitude"], site["longitude"]),
+            )
+        if not_found:
+            await message.answer(
+                "\n".join(f"❌ পাওয়া যায় নাই: {code}" for code in not_found),
+                reply_markup=normal_admin_keyboard(),
+            )
+
+    @dispatcher.message(F.text.in_({"➕ সাইট কোড যোগ", "/sitecodeadd"}))
+    async def request_site_code_add(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await message.answer("Master Admin প্রবেশ প্রয়োজন।")
+            return
+        await state.set_state(SiteManagementFlow.waiting_for_site_code)
+        await message.answer("সাইট কোড লিখুন, যেমন CTG715:")
+
+    @dispatcher.message(SiteManagementFlow.waiting_for_site_code)
+    async def receive_new_site_code(message: Message, state: FSMContext) -> None:
+        code = extract_site_queries(message.text or "")
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await state.clear()
+            await message.answer("Master Admin প্রবেশ প্রয়োজন।")
+            return
+        if len(code) != 1:
+            await message.answer("একটি সঠিক সাইট কোড লিখুন, যেমন CTG715:")
+            return
+        await state.update_data(site_code=code[0])
+        await state.set_state(SiteManagementFlow.waiting_for_site_name)
+        await message.answer("জায়গার নাম লিখুন:")
+
+    @dispatcher.message(SiteManagementFlow.waiting_for_site_name)
+    async def receive_new_site_name(message: Message, state: FSMContext) -> None:
+        site_name = (message.text or "").strip()
+        if not site_name or len(site_name) > 200:
+            await message.answer("জায়গার নাম ১ থেকে ২০০ অক্ষরের মধ্যে লিখুন:")
+            return
+        await state.update_data(site_name=site_name)
+        await state.set_state(SiteManagementFlow.waiting_for_site_address)
+        await message.answer("সাইটের ঠিকানা লিখুন:")
+
+    @dispatcher.message(SiteManagementFlow.waiting_for_site_address)
+    async def receive_new_site_address(message: Message, state: FSMContext) -> None:
+        address = (message.text or "").strip()
+        if not address or len(address) > 500:
+            await message.answer("ঠিকানা ১ থেকে ৫০০ অক্ষরের মধ্যে লিখুন:")
+            return
+        await state.update_data(address=address)
+        await state.set_state(SiteManagementFlow.waiting_for_site_coordinates)
+        await message.answer("Lat-Long লিখুন, যেমন 22.3569, 91.7832:")
+
+    @dispatcher.message(SiteManagementFlow.waiting_for_site_coordinates)
+    async def save_new_site(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await state.clear()
+            await message.answer("Master Admin প্রবেশ প্রয়োজন।")
+            return
+        values = re.split(r"\s*[,;]\s*", (message.text or "").strip())
+        try:
+            if len(values) != 2:
+                raise ValueError
+            latitude, longitude = map(float, values)
+            if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+                raise ValueError
+        except ValueError:
+            await message.answer("সঠিক Lat-Long লিখুন, যেমন 22.3569, 91.7832:")
+            return
+        data = await state.get_data()
+        save_site(
+            data["site_code"],
+            data["site_name"],
+            data["address"],
+            latitude,
+            longitude,
         )
-        office_location = get_office_location()
-        office_distance = (
-            f"\nঅফিস থেকে দূরত্ব: "
-            f"{haversine_km(*office_location, site['latitude'], site['longitude']):.1f} km"
-            if office_location
-            else ""
-        )
+        await state.clear()
         await message.answer(
-            f"📍 সাইট: {site['site_code']}\n"
-            f"নাম/ID: {site['site_name'] or 'তথ্য নেই'}\n"
-            f"ঠিকানা: {site['address'] or 'তথ্য নেই'}\n"
-            f"Lat/Long: {site['latitude']}, {site['longitude']}\n"
-            f"অফিস: {site['office'] or 'তথ্য নেই'}\n"
-            f"ম্যাপ: {map_link}"
-            f"{office_distance}",
-            reply_markup=normal_admin_keyboard(),
+            "✅ সেভ হইছে\n"
+            f"📍 সাইট কোড: {data['site_code']}\n"
+            f"🏠 জায়গার নাম: {data['site_name']}\n"
+            f"🗺 ঠিকানা: {data['address']}\n"
+            f"📌 Lat-Long: {latitude}, {longitude}",
+            reply_markup=site_management_keyboard(),
+        )
+
+    @dispatcher.message(F.text.in_({"✏️ সাইট কোড এডিট", "/sitecodeedit"}))
+    async def request_site_edit(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await message.answer("Master Admin প্রবেশ প্রয়োজন।")
+            return
+        await state.set_state(SiteManagementFlow.waiting_for_edit_code)
+        await message.answer("যে সাইট কোড এডিট করবেন সেটি লিখুন:")
+
+    @dispatcher.message(SiteManagementFlow.waiting_for_edit_code)
+    async def receive_site_edit_code(message: Message, state: FSMContext) -> None:
+        codes = extract_site_queries(message.text or "")
+        if len(codes) != 1:
+            await message.answer("একটি সঠিক সাইট কোড লিখুন:")
+            return
+        site = get_site(codes[0])
+        if site is None:
+            await message.answer("এই সাইট কোড ডাটাবেসে নেই। আবার লিখুন:")
+            return
+        await state.update_data(site_code=site["site_code"])
+        await state.set_state(SiteManagementFlow.waiting_for_edit_field)
+        await message.answer(
+            f"বর্তমান তথ্য:\n📍 {site['site_code']}\n"
+            f"🏠 জায়গার নাম: {site['site_name'] or 'তথ্য নেই'}\n"
+            f"🗺 ঠিকানা: {site['address'] or 'তথ্য নেই'}\n"
+            f"📌 Lat-Long: {site['latitude']}, {site['longitude']}\n\n"
+            "কোন তথ্য বদলাবেন?",
+            reply_markup=site_edit_fields_keyboard(),
+        )
+
+    @dispatcher.message(SiteManagementFlow.waiting_for_edit_field)
+    async def choose_site_edit_field(message: Message, state: FSMContext) -> None:
+        field = {
+            "জায়গার নাম": "site_name",
+            "ঠিকানা": "address",
+            "Lat-Long": "coordinates",
+        }.get((message.text or "").strip())
+        if field is None:
+            await message.answer("তালিকা থেকে কোন তথ্য বদলাবেন বাছাই করুন:")
+            return
+        await state.update_data(edit_field=field)
+        await state.set_state(SiteManagementFlow.waiting_for_edit_value)
+        prompt = {
+            "site_name": "নতুন জায়গার নাম লিখুন:",
+            "address": "নতুন ঠিকানা লিখুন:",
+            "coordinates": "নতুন Lat-Long লিখুন, যেমন 22.3569, 91.7832:",
+        }[field]
+        await message.answer(prompt)
+
+    @dispatcher.message(SiteManagementFlow.waiting_for_edit_value)
+    async def save_site_edit(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        current = get_site(data["site_code"])
+        if current is None:
+            await state.clear()
+            await message.answer("সাইটটি ডাটাবেসে পাওয়া যায়নি।")
+            return
+        field = data["edit_field"]
+        value = (message.text or "").strip()
+        name = current["site_name"] or ""
+        address = current["address"] or ""
+        latitude = current["latitude"]
+        longitude = current["longitude"]
+        if field == "site_name":
+            if not value or len(value) > 200:
+                await message.answer("জায়গার নাম ১ থেকে ২০০ অক্ষরের মধ্যে লিখুন:")
+                return
+            name = value
+        elif field == "address":
+            if not value or len(value) > 500:
+                await message.answer("ঠিকানা ১ থেকে ৫০০ অক্ষরের মধ্যে লিখুন:")
+                return
+            address = value
+        else:
+            values = re.split(r"\s*[,;]\s*", value)
+            try:
+                if len(values) != 2:
+                    raise ValueError
+                latitude, longitude = map(float, values)
+                if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+                    raise ValueError
+            except ValueError:
+                await message.answer("সঠিক Lat-Long লিখুন, যেমন 22.3569, 91.7832:")
+                return
+        save_site(data["site_code"], name, address, latitude, longitude)
+        await state.clear()
+        await message.answer(
+            f"✅ সেভ হইছে\n📍 {data['site_code']}\n🏠 {name}\n"
+            f"🗺 {address}\n📌 Lat-Long: {latitude}, {longitude}",
+            reply_markup=site_management_keyboard(),
+        )
+
+    @dispatcher.message(F.text.in_({"➕ চাবি যোগ", "/keyadd"}))
+    async def request_key_add(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await message.answer("Master Admin প্রবেশ প্রয়োজন।")
+            return
+        await state.set_state(KeyManagementFlow.waiting_for_site_code)
+        await message.answer("চাবির সাইট কোড লিখুন:")
+
+    @dispatcher.message(KeyManagementFlow.waiting_for_site_code)
+    async def receive_new_key_site_code(message: Message, state: FSMContext) -> None:
+        codes = extract_site_queries(message.text or "")
+        if len(codes) != 1:
+            await message.answer("একটি সঠিক সাইট কোড লিখুন:")
+            return
+        await state.update_data(site_code=codes[0])
+        await state.set_state(KeyManagementFlow.waiting_for_location)
+        await message.answer("চাবির অবস্থান লিখুন:")
+
+    @dispatcher.message(KeyManagementFlow.waiting_for_location)
+    async def receive_new_key_location(message: Message, state: FSMContext) -> None:
+        location = (message.text or "").strip()
+        if not location or len(location) > 500:
+            await message.answer("চাবির অবস্থান ১ থেকে ৫০০ অক্ষরের মধ্যে লিখুন:")
+            return
+        await state.update_data(key_location=location)
+        await state.set_state(KeyManagementFlow.waiting_for_power)
+        await message.answer("চাবির পাওয়ার তথ্য লিখুন:")
+
+    @dispatcher.message(KeyManagementFlow.waiting_for_power)
+    async def save_new_key(message: Message, state: FSMContext) -> None:
+        power = (message.text or "").strip()
+        if not power or len(power) > 500:
+            await message.answer("পাওয়ার তথ্য ১ থেকে ৫০০ অক্ষরের মধ্যে লিখুন:")
+            return
+        data = await state.get_data()
+        try:
+            save_manual_site_key(data["site_code"], data["key_location"], power)
+        except sqlite3.IntegrityError:
+            logging.exception("Manual key record conflicts with an existing row.")
+            await message.answer("এই সাইটে একই চাবির তথ্য আগে থেকেই আছে। নতুন তথ্য দিন:")
+            return
+        await state.clear()
+        await message.answer(
+            f"✅ সেভ হইছে\n🗝 সাইট: {data['site_code']}\n"
+            f"📍 অবস্থান: {data['key_location']}\n⚡ পাওয়ার তথ্য: {power}",
+            reply_markup=key_management_keyboard(),
+        )
+
+    @dispatcher.message(F.text.in_({"✏️ চাবি এডিট", "/keyedit", "/keychange"}))
+    async def request_key_edit(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "master_admin", authenticated_roles):
+            await message.answer("Master Admin প্রবেশ প্রয়োজন।")
+            return
+        await state.set_state(KeyManagementFlow.waiting_for_edit_code)
+        await message.answer("যে সাইটের চাবি এডিট করবেন তার সাইট কোড লিখুন:")
+
+    @dispatcher.message(KeyManagementFlow.waiting_for_edit_code)
+    async def receive_key_edit_code(message: Message, state: FSMContext) -> None:
+        codes = extract_site_queries(message.text or "")
+        if len(codes) != 1:
+            await message.answer("একটি সঠিক সাইট কোড লিখুন:")
+            return
+        keys = get_site_keys(codes[0])
+        if not keys:
+            await message.answer("এই সাইটের চাবির তথ্য পাওয়া যায়নি। আবার সাইট কোড লিখুন:")
+            return
+        key = next((item for item in keys if item["source_sheet"] == "manual"), keys[0])
+        location = str(key["board_location"] or "")
+        power = str(key["key_details"] or "")
+        await state.update_data(
+            site_code=key["site_code"],
+            key_id=key["id"],
+            key_location=location,
+            key_power=power,
+        )
+        await state.set_state(KeyManagementFlow.waiting_for_edit_field)
+        await message.answer(
+            f"বর্তমান চাবির তথ্য:\n🗝 সাইট: {key['site_code']}\n"
+            f"📍 অবস্থান: {location or 'তথ্য নেই'}\n⚡ পাওয়ার তথ্য: {power or 'তথ্য নেই'}\n\n"
+            "কোনটি বদলাবেন?",
+            reply_markup=key_edit_fields_keyboard(),
+        )
+
+    @dispatcher.message(KeyManagementFlow.waiting_for_edit_field)
+    async def choose_key_edit_field(message: Message, state: FSMContext) -> None:
+        field = {
+            "অবস্থান": "key_location",
+            "পাওয়ার তথ্য": "key_power",
+        }.get((message.text or "").strip())
+        if field is None:
+            await message.answer("তালিকা থেকে অবস্থান অথবা পাওয়ার তথ্য বাছাই করুন:")
+            return
+        await state.update_data(edit_field=field)
+        await state.set_state(KeyManagementFlow.waiting_for_edit_value)
+        await message.answer(
+            "নতুন অবস্থান লিখুন:" if field == "key_location" else "নতুন পাওয়ার তথ্য লিখুন:"
+        )
+
+    @dispatcher.message(KeyManagementFlow.waiting_for_edit_value)
+    async def save_key_edit(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        value = (message.text or "").strip()
+        if not value or len(value) > 500:
+            await message.answer("তথ্য ১ থেকে ৫০০ অক্ষরের মধ্যে লিখুন:")
+            return
+        location = data["key_location"]
+        power = data["key_power"]
+        if data["edit_field"] == "key_location":
+            location = value
+        else:
+            power = value
+        try:
+            updated = update_site_key(
+                data["site_code"],
+                location,
+                power,
+                key_id=data["key_id"],
+            )
+        except sqlite3.IntegrityError:
+            logging.exception("Edited key record conflicts with an existing row.")
+            await message.answer("এই একই চাবির তথ্য আগে থেকেই আছে। অন্য তথ্য লিখুন:")
+            return
+        if not updated:
+            await state.clear()
+            await message.answer("চাবির তথ্য আর পাওয়া যায়নি।")
+            return
+        await state.clear()
+        await message.answer(
+            f"✅ সেভ হইছে\n🗝 সাইট: {data['site_code']}\n"
+            f"📍 অবস্থান: {location}\n⚡ পাওয়ার তথ্য: {power}",
+            reply_markup=key_management_keyboard(),
         )
 
     @dispatcher.message(F.text == "🗝 চাবি")
@@ -524,6 +1804,65 @@ async def main() -> None:
         await message.answer(
             "\n".join(movement_lines),
             reply_markup=employee_list_keyboard(buttons),
+        )
+
+    @dispatcher.callback_query(F.data.startswith("sitekeys:"))
+    async def show_inline_site_keys(query: CallbackQuery) -> None:
+        code = query.data.partition(":")[2]
+        await query.answer()
+        keys = get_site_keys(code)
+        site = get_site(code)
+        place = site["site_name"] if site and site["site_name"] else ""
+        if not keys:
+            await query.bot.send_message(
+                chat_id=query.from_user.id,
+                text=f"❌ পাওয়া যায় নাই: {code}",
+                reply_markup=normal_admin_keyboard(),
+            )
+            return
+        for item in keys:
+            details = str(item["key_details"] or "").strip()
+            power_match = re.search(r"APLOY[^,\n]*", details, re.I)
+            power = power_match.group(0).strip() if power_match else ""
+            if not power and item["source_sheet"] == "manual":
+                power = details
+            lines = [f"🔑 {code}-এর চাবি"]
+            if item["board_location"]:
+                lines.append(f"📍 অবস্থান: {item['board_location']}")
+            if power:
+                lines.append(f"⚡ পাওয়ার: {power}")
+            if place:
+                lines.append(f"🏠 জায়গা: {place}")
+            await query.bot.send_message(
+                chat_id=query.from_user.id,
+                text="\n".join(lines),
+                reply_markup=normal_admin_keyboard(),
+            )
+
+    @dispatcher.callback_query(F.data == "back")
+    async def inline_back(query: CallbackQuery, state: FSMContext) -> None:
+        await query.answer()
+        await state.clear()
+        stack = menu_stacks.setdefault(query.from_user.id, ["home"])
+        if len(stack) > 1:
+            stack.pop()
+        menu = stack[-1]
+        title, keyboard_factory = menu_details[menu]
+        await query.bot.send_message(
+            chat_id=query.from_user.id,
+            text=title,
+            reply_markup=keyboard_factory(),
+        )
+
+    @dispatcher.callback_query(F.data == "home")
+    async def inline_home(query: CallbackQuery, state: FSMContext) -> None:
+        await query.answer()
+        await state.clear()
+        menu_stacks[query.from_user.id] = ["home"]
+        await query.bot.send_message(
+            chat_id=query.from_user.id,
+            text="OPERATION — Home",
+            reply_markup=home_keyboard(),
         )
 
     @dispatcher.callback_query(F.data.startswith("employee:"))
@@ -637,21 +1976,30 @@ async def main() -> None:
         await message.answer("\n".join(lines), reply_markup=normal_admin_keyboard())
 
     @dispatcher.message(F.text == "📋 TT")
-    async def show_active_tts(message: Message) -> None:
+    async def show_tt_menu(message: Message) -> None:
         if not has_role(message.from_user.id, "admin", authenticated_roles):
             await message.answer("আগে Admin হিসেবে প্রবেশ করুন।", reply_markup=home_keyboard())
             return
-        await message.answer("⏳ চালু TT লোড হচ্ছে...")
-        tickets = get_active_tts()
+        await send_menu(message, "tt")
+
+    @dispatcher.message(F.text == "📋 আজকের TT")
+    async def show_today_tts(message: Message) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await message.answer(
+                "Admin password দিয়ে প্রবেশ করুন।",
+                reply_markup=home_keyboard(),
+            )
+            return
+        remember_detail_screen(message.from_user.id, "tt")
+        tickets = get_today_tts()
         if not tickets:
             await message.answer(
-                "এখন কোনো চালু TT নেই। WhatsApp listener চালু আছে এবং "
-                "WHATSAPP_GROUP_ID সঠিক কি না যাচাই করুন।",
-                reply_markup=normal_admin_keyboard(),
+                "আজকের TT নেই।",
+                reply_markup=tt_keyboard(),
             )
             return
 
-        buttons = [
+        assignable = [
             (
                 ticket["tt_id"],
                 ticket["site_code"],
@@ -660,10 +2008,10 @@ async def main() -> None:
                 ticket["eta_minutes"],
             )
             for ticket in tickets
+            if ticket["status"] in {"open", "assigned", "in_progress"}
         ]
         lines = [
-            "📋 চালু TT:",
-            "কর্মী assign/ETA দিতে TT বাটনে চাপুন।",
+            f"📋 আজকের TT · {datetime.now(BANGLADESH_TIMEZONE).date().isoformat()}:",
         ]
         for ticket in tickets[:30]:
             assignee = ticket["full_name"] or "কর্মী assign হয়নি"
@@ -673,23 +2021,191 @@ async def main() -> None:
                 else "ETA নেই"
             )
             lines.append(
-                f"\n• {ticket['site_code']} — {ticket['work_type']}\n"
-                f"  যাচ্ছে: {assignee} · {eta}"
+                f"\n• TT#{ticket['tt_id']} — {ticket['site_code']} — {ticket['work_type']}\n"
+                f"  দায়িত্ব: {assignee} · {eta}"
                 + (
                     f"\n  সময়: {ticket['scheduled_time']}"
                     if ticket["scheduled_time"]
                     else f"\n  পাওয়া: {ticket['received_at']}"
                 )
                 + (
+                    f"\n  গ্রুপ: {ticket['source_group_name'] or ticket['source_chat_id']}"
+                )
+                + (
                     f"\n  প্রেরক: {ticket['sender_name']}"
                     if ticket["sender_name"]
                     else ""
                 )
+                + (
+                    f"\n  অবস্থা: {'✅ শেষ' if ticket['completed_at'] else '⏳ অসম্পন্ন'}"
+                )
             )
+        if assignable:
+            lines.insert(1, "Assign/ETA দিতে চালু TT-তে চাপুন।")
         await message.answer(
             "\n".join(lines),
-            reply_markup=tt_list_keyboard(buttons),
+            reply_markup=tt_list_keyboard(assignable),
         )
+
+    @dispatcher.message(F.text == "🔍 সাইট কোড দিয়া খোঁজো")
+    async def request_tt_site_search(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await message.answer(
+                "Admin password দিয়ে প্রবেশ করুন।",
+                reply_markup=home_keyboard(),
+            )
+            return
+        await begin_tt_site_search(message, state)
+
+    @dispatcher.message(TTTrackerFlow.waiting_for_site_code)
+    async def receive_tt_site_search(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await state.clear()
+            await message.answer("Admin প্রবেশ প্রয়োজন।", reply_markup=home_keyboard())
+            return
+        if not is_valid_tt_site_code(message.text or ""):
+            await message.answer(
+                "সাইট কোড সঠিক নয়। যেমন CTG715 বা CGHTZ03 লিখুন:",
+                reply_markup=tt_keyboard(),
+            )
+            return
+        await state.clear()
+        await show_tt_site_history(message, message.text or "")
+
+    @dispatcher.message(F.text == "➕ TT ম্যানুয়াল যোগ")
+    async def request_manual_tt(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await message.answer(
+                "Admin password দিয়ে প্রবেশ করুন।",
+                reply_markup=home_keyboard(),
+            )
+            return
+        await begin_manual_tt(message, state)
+
+    @dispatcher.message(TTTrackerFlow.waiting_for_manual_site_code)
+    async def receive_manual_tt_site(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await state.clear()
+            await message.answer("Admin প্রবেশ প্রয়োজন।", reply_markup=home_keyboard())
+            return
+        site_code = (message.text or "").strip()
+        if not is_valid_tt_site_code(site_code):
+            await message.answer(
+                "সাইট কোড সঠিক নয়। যেমন CTG715 বা CGHTZ03 লিখুন:",
+                reply_markup=tt_keyboard(),
+            )
+            return
+        await state.update_data(manual_site_code=site_code.upper())
+        await state.set_state(TTTrackerFlow.waiting_for_manual_time)
+        await message.answer(
+            "TT আসার সময় লিখুন (HH:MM, যেমন 14:35):",
+            reply_markup=tt_keyboard(),
+        )
+
+    @dispatcher.message(TTTrackerFlow.waiting_for_manual_time)
+    async def receive_manual_tt_time(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await state.clear()
+            await message.answer("Admin প্রবেশ প্রয়োজন।", reply_markup=home_keyboard())
+            return
+        value = (message.text or "").strip()
+        try:
+            if re.fullmatch(r"\d{1,2}:\d{2}", value):
+                parsed = datetime.strptime(value, "%H:%M").time()
+                received_at = datetime.combine(
+                    datetime.now(BANGLADESH_TIMEZONE).date(),
+                    parsed,
+                    tzinfo=BANGLADESH_TIMEZONE,
+                )
+            else:
+                received_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if received_at.tzinfo is None:
+                    received_at = received_at.replace(tzinfo=BANGLADESH_TIMEZONE)
+                else:
+                    received_at = received_at.astimezone(BANGLADESH_TIMEZONE)
+        except ValueError:
+            await message.answer(
+                "সময় HH:MM লিখুন, যেমন 14:35; অথবা YYYY-MM-DD HH:MM দিন:",
+                reply_markup=tt_keyboard(),
+            )
+            return
+        await state.update_data(manual_received_at=received_at.isoformat())
+        await state.set_state(TTTrackerFlow.waiting_for_manual_caller)
+        await message.answer(
+            "কে ফোন বা মেসেজ করে TT জানিয়েছে তার নাম লিখুন:",
+            reply_markup=tt_keyboard(),
+        )
+
+    @dispatcher.message(TTTrackerFlow.waiting_for_manual_caller)
+    async def receive_manual_tt_caller(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await state.clear()
+            await message.answer("Admin প্রবেশ প্রয়োজন।", reply_markup=home_keyboard())
+            return
+        caller = (message.text or "").strip()
+        if not caller:
+            await message.answer("নাম লিখুন:", reply_markup=tt_keyboard())
+            return
+        await state.update_data(manual_caller=caller)
+        await state.set_state(TTTrackerFlow.waiting_for_manual_issue)
+        await message.answer(
+            "কি সমস্যা হয়েছে লিখুন:",
+            reply_markup=tt_keyboard(),
+        )
+
+    @dispatcher.message(TTTrackerFlow.waiting_for_manual_issue)
+    async def receive_manual_tt_issue(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await state.clear()
+            await message.answer("Admin প্রবেশ প্রয়োজন।", reply_markup=home_keyboard())
+            return
+        issue = (message.text or "").strip()
+        if not issue:
+            await message.answer("সমস্যার বিবরণ লিখুন:", reply_markup=tt_keyboard())
+            return
+        data = await state.get_data()
+        try:
+            created = await asyncio.to_thread(
+                create_manual_tt,
+                site_code=data["manual_site_code"],
+                received_at=data["manual_received_at"],
+                caller=data["manual_caller"],
+                issue=issue,
+                created_by=str(message.from_user.id),
+            )
+        except (sqlite3.Error, ValueError):
+            logging.exception("Manual TT could not be saved.")
+            await state.clear()
+            await message.answer(
+                "TT সংরক্ষণ হয়নি। ডাটাবেস ও সাইট কোড যাচাই করে আবার চেষ্টা করুন।",
+                reply_markup=tt_keyboard(),
+            )
+            return
+        await state.clear()
+        remember_detail_screen(message.from_user.id, "tt")
+        await message.answer(
+            (
+                f"✅ Manual TT যোগ হয়েছে\n"
+                f"সাইট: {data['manual_site_code']}\n"
+                f"সময়: {format_attendance_time(data['manual_received_at'])}\n"
+                f"জানিয়েছে: {data['manual_caller']}\n"
+                f"সমস্যা: {issue}"
+                if created
+                else "একই সাইট কোড ও মিনিটে TT আগে থেকেই আছে; duplicate যোগ হয়নি।"
+            ),
+            reply_markup=tt_keyboard(),
+        )
+
+    @dispatcher.message(F.text == "📥 TT Tracker ডাউনলোড")
+    async def request_tt_tracker_download(message: Message) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await message.answer(
+                "Admin password দিয়ে প্রবেশ করুন।",
+                reply_markup=home_keyboard(),
+            )
+            return
+        remember_detail_screen(message.from_user.id, "tt")
+        await download_tt_tracker(message)
 
     @dispatcher.callback_query(F.data.startswith("tt:"))
     async def request_tt_assignment(
@@ -797,6 +2313,7 @@ async def main() -> None:
 
     @dispatcher.message(MasterFlow.waiting_for_new_password)
     async def save_new_password(message: Message, state: FSMContext) -> None:
+        await cleanup.delete_password_message(bot, message)
         if not has_role(message.from_user.id, "master_admin", authenticated_roles):
             await state.clear()
             await message.answer("Master Admin প্রবেশ প্রয়োজন।")
@@ -900,10 +2417,7 @@ async def main() -> None:
         if not has_role(message.from_user.id, "master_admin", authenticated_roles):
             await message.answer("Master Admin প্রবেশ প্রয়োজন।")
             return
-        await message.answer(
-            "Employee পরিচালনা:",
-            reply_markup=employee_management_keyboard(),
-        )
+        await send_menu(message, "employee_management")
 
     @dispatcher.message(F.text == "➕ Employee যোগ")
     async def request_new_employee(message: Message, state: FSMContext) -> None:
@@ -1125,10 +2639,42 @@ async def main() -> None:
             reply_markup=master_admin_keyboard(),
         )
 
-    logging.info("✅ OPERATION Telegram bot is ready and polling.")
+    logging.info("Telegram bot setup complete; starting long polling.")
     try:
+        await bot.set_my_commands(
+            [
+                BotCommand(command="start", description="Main Menu"),
+                BotCommand(command="back", description="আগের মেনু"),
+                BotCommand(command="home", description="Main Menu"),
+                BotCommand(command="admin", description="Admin login"),
+                BotCommand(command="masteradmin", description="Master Admin login"),
+                BotCommand(command="employee", description="Employee login"),
+                BotCommand(command="language", description="ভাষা বাছাই"),
+                BotCommand(command="site", description="সাইট খুঁজুন"),
+                BotCommand(command="key", description="চাবি খুঁজুন"),
+                BotCommand(command="tt", description="TT তালিকা"),
+                BotCommand(command="attendance", description="Attendance মেনু"),
+                BotCommand(command="sitecodeadd", description="সাইট কোড যোগ"),
+                BotCommand(command="sitecodeedit", description="সাইট কোড এডিট"),
+                BotCommand(command="keyadd", description="চাবি যোগ"),
+                BotCommand(command="keyedit", description="চাবি এডিট"),
+                BotCommand(command="keychange", description="চাবি পরিবর্তন"),
+                BotCommand(command="passwordchange", description="পাসওয়ার্ড পরিবর্তন"),
+                BotCommand(command="excelupload", description="Excel আপলোড"),
+                BotCommand(command="whatsappconnect", description="WhatsApp Connect"),
+                BotCommand(command="ttstatus", description="TT Live Status"),
+                BotCommand(command="ttstop", description="TT Status বন্ধ"),
+                BotCommand(command="ttexport", description="TT Excel রিপোর্ট"),
+                BotCommand(command="ttsite", description="সাইট কোড দিয়ে TT খোঁজ"),
+                BotCommand(command="ttmanual", description="Manual TT যোগ"),
+                BotCommand(command="ttdownload", description="TT Tracker ডাউনলোড"),
+            ]
+        )
         await dispatcher.start_polling(bot)
     finally:
+        for user_id in tuple(set(tt_status_tasks) | set(tt_status_messages)):
+            await stop_tt_status(user_id)
+        await status_bot.session.close()
         await bot.session.close()
 
 

@@ -18,6 +18,8 @@ RUN cd /app/whatsapp_bridge && npm ci --omit=dev
 
 COPY bot/app /app/bot/app
 COPY whatsapp_bridge/src /app/whatsapp_bridge/src
+COPY ["ON AIR SITES DETAILS _250630.xlsx", "/app/ON AIR SITES DETAILS _250630.xlsx"]
+COPY ["TT Traker .xlsx", "/app/TT Traker .xlsx"]
 COPY deploy/supervisord.conf /etc/supervisor/conf.d/operation.conf
 
 RUN mkdir -p /var/data /var/data/logs

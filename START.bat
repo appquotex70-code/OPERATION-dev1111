@@ -5,19 +5,19 @@ cd /d "%~dp0"
 
 echo.
 echo ============================================
-echo       OPERATION - চালু করার প্রস্তুতি
+echo       OPERATION - STARTUP
 echo ============================================
 echo.
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start-operation.ps1"
 if errorlevel 1 (
     echo.
-    echo ❌ OPERATION চালু করা যায়নি। উপরের সমস্যা দেখে সমাধান করুন।
+    echo OPERATION could not start. Check the errors above.
     pause
     exit /b 1
 )
 
 echo.
-echo ✅ OPERATION-এর setup শেষ। Bot ও WhatsApp bridge আলাদা window-তে চলছে।
+echo OPERATION setup is complete. Bot and WhatsApp bridge are running in separate windows.
 pause
 endlocal

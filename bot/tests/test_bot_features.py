@@ -5,23 +5,36 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import date, datetime, timezone
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from aiogram.methods import EditMessageText, SendMessage
 from aiogram.types import Chat, Message
-from app import config, database, tt_worker
+from app import attendance_worker, config, database, employee_sync_worker, tt_worker
+from app import tt_tracking_worker
+from app import tt_extractor
+from app import whatsapp_qr
 from app.config import Settings
-from app.keyboards import home_keyboard
+from app.keyboards import (
+    attendance_keyboard,
+    employee_list_keyboard,
+    home_keyboard,
+    master_admin_keyboard,
+    tt_keyboard,
+    tt_list_keyboard,
+)
 from app.main import (
     ScreenReplacementMiddleware,
     decorate_bot_text,
     employee_dot,
     haversine_km,
+    extract_site_queries,
 )
 from app.tt_parser import format_tt_notification, parse_tt_message
+from app.tt_reporting import generate_tt_export
 
 
 TT_SAMPLE_ONE = """@MD SOHEL RANA Bhai, Please send PGR team at following sites
@@ -59,6 +72,80 @@ class BotFeatureTests(unittest.TestCase):
             source_group_name="PGR Operations",
             received_at="2025-06-30T12:30:00+00:00",
         )
+
+    def test_bulk_site_query_normalization(self) -> None:
+        self.assertEqual(
+            extract_site_queries(
+                "CTG715\nCTG1186\nCTG_X1186\n715\nctg0715, CTG9999"
+            ),
+            ["CTG715", "CTG1186", "CTG9999"],
+        )
+
+    def test_tt_parser_accepts_suffixed_ctg_codes(self) -> None:
+        records = parse_tt_message(
+            "PGR CTG_X1186 and CTG715",
+            source_chat_id="group",
+            source_message_id="msg",
+            source_sender_id="sender",
+            sender_name="Sender",
+            source_group_name="PGR Group",
+            received_at="2025-06-30T12:30:00+00:00",
+        )
+        self.assertEqual(
+            [record.site_code for record in records],
+            ["CTG1186", "CTG715"],
+        )
+
+    def test_tt_parser_accepts_tracker_prefixes_and_preserves_group_role(self) -> None:
+        records = parse_tt_message(
+            "Trouble Ticket CGHTZ03 and CGKTL0003",
+            source_chat_id="group",
+            source_message_id="msg",
+            source_sender_id="sender",
+            sender_name="Sender",
+            source_group_name="Metro",
+            received_at="2025-06-30T12:30:00+00:00",
+            source_group_role="metro",
+        )
+        self.assertEqual(
+            [record.site_code for record in records],
+            ["CGHTZ03", "CGKTL0003"],
+        )
+        self.assertTrue(all(record.source_group_role == "metro" for record in records))
+        self.assertTrue(all("Trouble Ticket" in record.issue for record in records))
+        pga = self.parse_sample("PGA CTG0001")
+        self.assertEqual(pga[0].work_type, "PGA")
+        self.assertEqual(self.parse_sample("TT CGMAB1")[0].site_code, "CGMAB1")
+
+    def test_user_language_is_persistent(self) -> None:
+        database.set_user_language(12345, "en")
+        self.assertEqual(database.get_user_language(12345), "en")
+
+    def test_whatsapp_qr_is_available_only_while_fresh(self) -> None:
+        status_path = Path(self.temp_dir.name) / "whatsapp-status.json"
+        qr_path = Path(self.temp_dir.name) / "whatsapp-qr.png"
+        qr_path.write_bytes(b"test QR image")
+        status_path.write_text(
+            json.dumps({"status": "qr", "qr_generated_at": 100}),
+            encoding="utf-8",
+        )
+
+        with (
+            patch.object(whatsapp_qr, "BRIDGE_STATUS_PATH", status_path),
+            patch.object(whatsapp_qr, "QR_IMAGE_PATH", qr_path),
+        ):
+            self.assertEqual(whatsapp_qr.load_whatsapp_qr(now=119), ("qr", qr_path))
+            self.assertEqual(whatsapp_qr.load_whatsapp_qr(now=121), ("expired", None))
+
+    def test_whatsapp_qr_reports_connected_state_without_an_image(self) -> None:
+        status_path = Path(self.temp_dir.name) / "whatsapp-status.json"
+        status_path.write_text(
+            json.dumps({"status": "connected"}),
+            encoding="utf-8",
+        )
+
+        with patch.object(whatsapp_qr, "BRIDGE_STATUS_PATH", status_path):
+            self.assertEqual(whatsapp_qr.load_whatsapp_qr(), ("connected", None))
 
     def test_dashboard_counts_and_employee_deactivation(self) -> None:
         self.assertEqual(database.dashboard_counts(), (0, 0, 0))
@@ -161,6 +248,161 @@ class BotFeatureTests(unittest.TestCase):
         self.assertEqual(database.get_office_location(), (22.3, 91.8))
         self.assertEqual(haversine_km(22.3, 91.8, 22.3, 91.8), 0)
 
+    def test_manual_site_and_key_changes_share_excel_tables(self) -> None:
+        with database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO sites (
+                    site_code, site_name, address, latitude, longitude, source_sheet
+                ) VALUES ('CTG_X0715', 'Old name', 'Old address', 22.3, 91.8, 'Sites')
+                """
+            )
+        database.save_site("CTG715", "New name", "New address", 22.4, 91.9)
+        site = database.get_site("CTG0715")
+        self.assertEqual(site["site_name"], "New name")
+        self.assertEqual(site["address"], "New address")
+        self.assertEqual(site["site_code"], "CTG_X0715")
+        with database.connect() as connection:
+            site_count = connection.execute("SELECT COUNT(*) FROM sites").fetchone()[0]
+        self.assertEqual(site_count, 1)
+
+        database.save_manual_site_key("CTG715", "Control room", "APLOY 10 kW")
+        key = database.get_site_keys("CTG0715")[0]
+        self.assertEqual(key["board_location"], "Control room")
+        self.assertEqual(key["key_details"], "APLOY 10 kW")
+        self.assertTrue(
+            database.update_site_key(
+                key["site_code"],
+                "Security desk",
+                "APLOY 15 kW",
+                key_id=key["id"],
+            )
+        )
+        updated = next(
+            item for item in database.get_site_keys("CTG715")
+            if item["source_sheet"] == "manual"
+        )
+        self.assertEqual(updated["board_location"], "Security desk")
+        self.assertEqual(updated["key_details"], "APLOY 15 kW")
+
+        with database.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO site_keys (site_code, key_details, board_location, source_sheet)
+                VALUES ('CTG0715', 'Imported power', 'Imported location', 'Excel')
+                """
+            )
+            imported_key_id = cursor.lastrowid
+        self.assertTrue(
+            database.update_site_key(
+                "CTG715",
+                "Edited imported location",
+                "Edited imported power",
+                key_id=imported_key_id,
+            )
+        )
+        imported_key = next(
+            item for item in database.get_site_keys("CTG715")
+            if item["id"] == imported_key_id
+        )
+        self.assertEqual(imported_key["source_sheet"], "Excel")
+        self.assertEqual(imported_key["board_location"], "Edited imported location")
+
+    def test_manual_and_whatsapp_attendance_are_deduplicated_per_employee_day(self) -> None:
+        database.add_employee("EMP001", "Test Employee")
+        database.add_employee("EMP002", "Absent Employee")
+        self.assertTrue(database.record_attendance("EMP001", "manual"))
+        self.assertFalse(database.record_attendance("EMP001", "whatsapp"))
+        present, absent = database.get_today_attendance()
+        self.assertEqual([row["employee_id"] for row in present], ["EMP001"])
+        self.assertEqual([row["employee_id"] for row in absent], ["EMP002"])
+
+    def test_whatsapp_attendance_worker_matches_active_employee_and_deduplicates(self) -> None:
+        database.add_employee("EMP001", "Test Employee")
+        payload = {
+            "text": "Attendance: Test Employee EMP001 present",
+            "received_at": datetime.now(timezone.utc).isoformat(),
+        }
+        output = StringIO()
+        with patch("sys.stdin", StringIO(json.dumps(payload))), redirect_stdout(output):
+            self.assertEqual(attendance_worker.main(), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["status"], "saved")
+        self.assertEqual(result["employees"], ["Test Employee"])
+
+        output = StringIO()
+        with patch("sys.stdin", StringIO(json.dumps(payload))), redirect_stdout(output):
+            self.assertEqual(attendance_worker.main(), 0)
+        self.assertEqual(json.loads(output.getvalue())["status"], "duplicate")
+
+    def test_whatsapp_group_employee_sync_saves_phone_name_photo_and_stable_id(self) -> None:
+        database.add_employee("EMP001", "Existing Employee")
+        database.update_employee_profile(
+            "EMP001",
+            "Address",
+            "Technician",
+            "+880 1712-345678",
+        )
+        payload = {
+            "employees": [
+                {
+                    "whatsapp_id": "8801712345678@s.whatsapp.net",
+                    "name": "Synced Employee",
+                    "mobile": "8801712345678",
+                    "photo_base64": "cGhvdG8=",
+                }
+            ]
+        }
+        output = StringIO()
+        with patch("sys.stdin", StringIO(json.dumps(payload))), redirect_stdout(output):
+            self.assertEqual(employee_sync_worker.main(), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["employee_ids"], ["EMP001"])
+
+        employee = database.get_employee("EMP001")
+        self.assertEqual(employee["full_name"], "Synced Employee")
+        self.assertEqual(employee["mobile"], "8801712345678")
+        self.assertEqual(employee["photo"], b"photo")
+        self.assertEqual(employee["whatsapp_id"], "8801712345678@s.whatsapp.net")
+        self.assertEqual(len(database.get_live_employees()), 1)
+
+    def test_whatsapp_group_employee_sync_uses_phone_as_employee_id(self) -> None:
+        employee_id = database.upsert_whatsapp_employee(
+            "8801712345678@s.whatsapp.net",
+            "Synced Employee",
+            "8801712345678",
+            b"profile",
+        )
+        self.assertEqual(employee_id, "8801712345678")
+        employee = database.get_employee(employee_id)
+        self.assertEqual(employee["full_name"], "Synced Employee")
+        self.assertEqual(employee["mobile"], "8801712345678")
+        self.assertEqual(employee["photo"], b"profile")
+
+    def test_menus_always_have_back_and_home_controls(self) -> None:
+        for menu in (
+            home_keyboard(),
+            master_admin_keyboard(),
+            attendance_keyboard(),
+            tt_keyboard(),
+        ):
+            self.assertEqual(
+                [button.text for button in menu.keyboard[-1]],
+                ["⬅️ Back", "🏠 Home"],
+            )
+        prompt = ScreenReplacementMiddleware._with_navigation(None)
+        self.assertEqual(
+            [button.text for button in prompt.keyboard[-1]],
+            ["⬅️ Back", "🏠 Home"],
+        )
+        employee_markup = employee_list_keyboard([("EMP001", "Test Employee", "🟢")])
+        tt_markup = tt_list_keyboard([(1, "CTG715", "PG Running", "", None)])
+        for markup in (employee_markup, tt_markup):
+            self.assertEqual(
+                [button.text for button in markup.inline_keyboard[-1]],
+                ["⬅️ Back", "🏠 Home"],
+            )
+
     def test_tt_assignment_populates_movement_and_employee_profile(self) -> None:
         database.add_employee("EMP001", "Test Employee")
         self.assertTrue(
@@ -259,16 +501,22 @@ class BotFeatureTests(unittest.TestCase):
 
     def test_worker_parses_and_saves_without_live_telegram_send(self) -> None:
         payload = {
-            "text": "PGR team at CTG0101 and CTG0102",
+            "text": "এই সাইটে টিম পাঠান CTG0101 and CTG0102",
             "source_chat_id": "group-jid",
             "source_message_id": "worker-message",
             "source_sender_id": "sender-jid",
             "sender_name": "Worker Test",
             "source_group_name": "Operations",
             "received_at": "2025-06-30T12:30:00+00:00",
+            "source_group_role": "group",
+            "chat_type": "direct",
         }
         output = StringIO()
-        with patch("sys.stdin", StringIO(json.dumps(payload))), redirect_stdout(output):
+        with (
+            patch("sys.stdin", StringIO(json.dumps(payload))),
+            patch("app.tt_worker.extract_message", return_value=({}, None)),
+            redirect_stdout(output),
+        ):
             exit_code = asyncio.run(tt_worker.main())
 
         self.assertEqual(exit_code, 0)
@@ -276,6 +524,464 @@ class BotFeatureTests(unittest.TestCase):
         self.assertEqual(result["status"], "saved_without_admin_recipient")
         self.assertEqual(result["site_codes"], ["CTG0101", "CTG0102"])
         self.assertEqual(len(database.get_active_tts()), 2)
+        tickets, messages = database.get_tt_site_history("CTG0101", "2025-06-30")
+        self.assertEqual(len(tickets), 1)
+        self.assertEqual(len(messages), 1)
+
+    def test_recharge_group_message_creates_employee_attributed_recharge_tt(self) -> None:
+        employee_id = database.upsert_whatsapp_employee(
+            "employee-jid",
+            "Rafi Ahmed",
+            "8801712345678",
+        )
+        payload = {
+            "text": "Recharge completed for CTG0715",
+            "source_chat_id": "recharge-group",
+            "source_message_id": "recharge-message",
+            "source_sender_id": "employee-jid",
+            "source_sender_phone": "8801712345678",
+            "sender_name": "WhatsApp Display",
+            "source_group_name": "EM_Token_poin",
+            "source_group_role": "recharge",
+            "chat_type": "group",
+            "received_at": "2025-06-30T12:30:00+00:00",
+        }
+        output = StringIO()
+        with (
+            patch("sys.stdin", StringIO(json.dumps(payload))),
+            patch("app.tt_worker.extract_message", return_value=({}, None)),
+            patch("app.tt_worker.generate_tt_tracker"),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(asyncio.run(tt_worker.main()), 0)
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["status"], "saved_without_admin_recipient")
+        tickets, messages = database.get_tt_site_history("CTG715", "2025-06-30")
+        self.assertEqual(len(tickets), 1)
+        self.assertEqual(tickets[0]["work_type"], "Recharge")
+        self.assertEqual(tickets[0]["sender_name"], "Rafi Ahmed")
+        self.assertEqual(tickets[0]["assigned_employee_id"], employee_id)
+        self.assertEqual(tickets[0]["activity_employee_name"], "Rafi Ahmed")
+        self.assertEqual(messages[0]["source_group_role"], "recharge")
+
+    def test_sending_event_matches_oldest_bl_tt_once_and_keeps_aggregate_signals(self) -> None:
+        records = parse_tt_message(
+            "Trouble Ticket CTG0715",
+            source_chat_id="bl-group",
+            source_message_id="tt-message",
+            source_sender_id="sender",
+            sender_name="BL Sender",
+            source_group_name="BL",
+            received_at="2025-06-30T01:00:00+00:00",
+            source_group_role="bl",
+        )
+        database.ingest_tt_records(records)
+        self.assertEqual(
+            database.mark_tt_sending(
+                "bl-group",
+                "sending-with-code",
+                ["CTG715"],
+                "2025-06-30T01:12:00+00:00",
+            ),
+            (True, 1),
+        )
+        self.assertEqual(
+            database.mark_tt_sending(
+                "bl-group",
+                "sending-with-code",
+                ["CTG715"],
+                "2025-06-30T01:12:00+00:00",
+            ),
+            (False, 0),
+        )
+        self.assertEqual(
+            database.mark_tt_sending(
+                "bl-group",
+                "aggregate-sending",
+                [],
+                "2025-06-30T01:13:00+00:00",
+            ),
+            (True, 0),
+        )
+        summary = database.get_tt_tracking_summary(
+            "2025-06-30",
+            start_time="07:00:00",
+            end_time="17:00:01",
+        )
+        self.assertEqual(summary["total"], 1)
+        self.assertEqual(summary["sending"], 2)
+        self.assertEqual(summary["matched_sending"], 1)
+        self.assertEqual(summary["records"][0]["sending_minutes"], 12)
+
+    def test_tracking_worker_processes_sending_events_idempotently(self) -> None:
+        records = parse_tt_message(
+            "TT CTG0715",
+            source_chat_id="bl-group",
+            source_message_id="tt-message",
+            source_sender_id="sender",
+            sender_name="BL Sender",
+            source_group_name="BL",
+            received_at="2025-06-30T01:00:00+00:00",
+            source_group_role="bl",
+        )
+        database.ingest_tt_records(records)
+        payload = {
+            "event_type": "sending",
+            "text": "Sending CTG0715",
+            "source_chat_id": "bl-group",
+            "source_message_id": "sending-message",
+            "source_sender_id": "sender",
+            "sender_name": "BL Sender",
+            "source_group_name": "BL",
+            "received_at": "2025-06-30T01:15:00+00:00",
+        }
+        output = StringIO()
+        with (
+            patch("sys.stdin", StringIO(json.dumps(payload))),
+            patch("app.tt_tracking_worker.generate_tt_tracker"),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(tt_tracking_worker.main(), 0)
+        self.assertEqual(json.loads(output.getvalue())["matched"], 1)
+
+        output = StringIO()
+        with (
+            patch("sys.stdin", StringIO(json.dumps(payload))),
+            patch("app.tt_tracking_worker.generate_tt_tracker"),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(tt_tracking_worker.main(), 0)
+        self.assertEqual(json.loads(output.getvalue())["status"], "duplicate")
+
+    def test_metro_completion_matches_only_metro_tts_and_records_duration(self) -> None:
+        for role, message_id in (("bl", "bl-ticket"), ("metro", "metro-ticket")):
+            records = parse_tt_message(
+                f"TT {'CTG716' if role == 'bl' else 'CTG715'}",
+                source_chat_id=f"{role}-group",
+                source_message_id=message_id,
+                source_sender_id="sender",
+                sender_name="Sender",
+                source_group_name=role,
+                received_at="2025-06-30T01:00:00+00:00",
+                source_group_role=role,
+            )
+            database.ingest_tt_records(records)
+        self.assertEqual(
+            database.mark_metro_tt_completed(
+                "daily-group",
+                "done-message",
+                ["CTG715"],
+                "2025-06-30T01:45:00+00:00",
+                "Employee One",
+            ),
+            (True, 1),
+        )
+        self.assertEqual(
+            database.mark_metro_tt_completed(
+                "daily-group",
+                "done-message",
+                ["CTG715"],
+                "2025-06-30T01:45:00+00:00",
+                "Employee One",
+            ),
+            (False, 0),
+        )
+        with database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT source_group_role, status, completion_minutes,
+                       completion_sender
+                FROM tt_records ORDER BY source_group_role
+                """
+            ).fetchall()
+        metro = next(row for row in rows if row["source_group_role"] == "metro")
+        bl = next(row for row in rows if row["source_group_role"] == "bl")
+        self.assertEqual(metro["status"], "completed")
+        self.assertEqual(metro["completion_minutes"], 45)
+        self.assertEqual(metro["completion_sender"], "Employee One")
+        self.assertIsNone(bl["completion_minutes"])
+
+    def test_area_summary_and_0700_to_1700_excel_export(self) -> None:
+        with database.connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO sites (site_code, site_name, district, thana, source_sheet)
+                VALUES (?, ?, ?, ?, 'test')
+                """,
+                (
+                    ("CTG715", "Hathazari Site", "Chattogram", "Hathazari"),
+                    ("CTG716", "Patiya Site", "Chattogram", "Patiya"),
+                ),
+            )
+        for code, message_id, timestamp in (
+            ("CTG715", "in-window", "2025-06-30T01:00:00+00:00"),
+            ("CTG716", "out-of-window", "2025-06-30T11:01:00+00:00"),
+        ):
+            records = parse_tt_message(
+                f"TT {code}",
+                source_chat_id="bl-group",
+                source_message_id=message_id,
+                source_sender_id="sender",
+                sender_name="Sender",
+                source_group_name="BL",
+                received_at=timestamp,
+                source_group_role="bl",
+            )
+            database.ingest_tt_records(records)
+        metro_records = parse_tt_message(
+            "TT CTG717",
+            source_chat_id="metro-group",
+            source_message_id="metro-in-window",
+            source_sender_id="sender",
+            sender_name="Sender",
+            source_group_name="Metro",
+            received_at="2025-06-30T02:00:00+00:00",
+            source_group_role="metro",
+        )
+        database.ingest_tt_records(metro_records)
+        with database.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO tt_records (
+                    source_chat_id, source_message_id, source_sender_id,
+                    sender_name, source_group_name, site_code, work_type,
+                    received_at, source_group_role, issue,
+                    activity_employee_name
+                ) VALUES (
+                    'recharge-group', 'recharge-message', 'employee-jid',
+                    'Rafi Ahmed', 'EM_Token_poin', 'CTG718', 'Recharge',
+                    '2025-06-30T03:00:00+00:00', 'recharge',
+                    'Recharge completed', 'Rafi Ahmed'
+                )
+                """
+            )
+
+        from openpyxl import Workbook, load_workbook
+        from app import tt_reporting
+
+        template = Path(self.temp_dir.name) / "template.xlsx"
+        workbook = Workbook()
+        workbook.active.title = "BL Traker"
+        workbook["BL Traker"].append(
+            ("Date", "Site ID", "BL Responsible", "Notification time", "TT Type", "Issue", "Remarks")
+        )
+        for sheet_name, headers in (
+            ("KTBL Traker", ("Date", "Site ID", "Name", "Notification time", "Attend Time", "TT Type", "Issue", "Attend Person", "Remarks")),
+            ("STL Traker", ("Date", "Site ID", "Name", "Notification time", "TT Type", "Issue", "Remarks")),
+        ):
+            sheet = workbook.create_sheet(sheet_name)
+            sheet.append(headers)
+        workbook.save(template)
+
+        with (
+            patch.object(tt_reporting, "TRACKER_TEMPLATE", template),
+            patch.object(
+                tt_reporting, "_report_directory", return_value=Path(self.temp_dir.name)
+            ),
+        ):
+            generated = generate_tt_export(date(2025, 6, 30))
+        self.assertTrue(generated.is_file())
+        report = load_workbook(generated, data_only=True)
+        self.assertEqual(report["BL Traker"].max_column, 7)
+        self.assertEqual(report["KTBL Traker"].max_column, 9)
+        self.assertEqual(report["STL Traker"].max_column, 7)
+        self.assertEqual(report["BL Traker"]["B2"].value, "CTG715")
+        self.assertEqual(report["BL Traker"]["B3"].value, "CTG718")
+        self.assertEqual(report["BL Traker"]["C3"].value, "Rafi Ahmed")
+        self.assertEqual(report["BL Traker"]["E3"].value, "Recharge")
+        self.assertIn("Recharge by Rafi Ahmed", report["BL Traker"]["G3"].value)
+        self.assertEqual(report["KTBL Traker"]["B2"].value, "CTG717")
+        self.assertEqual(report["STL Traker"]["B2"].value, "CTG717")
+        self.assertIsNone(report["STL Traker"]["H2"].value)
+        self.assertEqual(report.sheetnames, ["BL Traker", "KTBL Traker", "STL Traker"])
+        self.assertEqual(
+            tuple(cell.value for cell in report["BL Traker"][1]),
+            ("Date", "Site ID", "BL Responsible", "Notification time", "TT Type", "Issue", "Remarks"),
+        )
+        self.assertEqual(report["BL Traker"]["G2"].value, "Pending Sending")
+        report.close()
+
+    def test_tt_deduplicates_by_normalized_site_and_received_minute(self) -> None:
+        first = parse_tt_message(
+            "TT CTG0715",
+            source_chat_id="group-one",
+            source_message_id="message-one",
+            source_sender_id="sender-one",
+            sender_name="Sender One",
+            source_group_name="Group One",
+            received_at="2025-06-30T01:00:05+00:00",
+            source_group_role="bl",
+        )
+        second = parse_tt_message(
+            "Team to CTG715",
+            source_chat_id="direct-chat",
+            source_message_id="message-two",
+            source_sender_id="sender-two",
+            sender_name="Sender Two",
+            source_group_name="Direct",
+            received_at="2025-06-30T01:00:59+00:00",
+            source_group_role="group",
+            force_tt=True,
+        )
+        self.assertEqual(len(database.ingest_tt_records(first)), 1)
+        self.assertEqual(database.ingest_tt_records(second), [])
+        recharge = replace(
+            first[0],
+            source_chat_id="recharge-group",
+            source_message_id="recharge-message",
+            source_group_role="recharge",
+            work_type="Recharge",
+        )
+        self.assertEqual(database.ingest_tt_records([recharge]), [recharge])
+        duplicate_recharge = replace(
+            recharge,
+            source_chat_id="another-recharge-group",
+            source_message_id="another-recharge-message",
+        )
+        self.assertEqual(database.ingest_tt_records([duplicate_recharge]), [])
+        with database.connect() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM tt_records").fetchone()[0],
+                2,
+            )
+
+    def test_manual_tt_and_site_history_join_group_activity(self) -> None:
+        database.add_employee("EMP001", "Rafi Ahmed")
+        self.assertTrue(
+            database.create_manual_tt(
+                site_code="CTG_X0715",
+                received_at="2025-06-30T14:35:00+06:00",
+                caller="Customer",
+                issue="Power down",
+                created_by="123",
+            )
+        )
+        self.assertFalse(
+            database.create_manual_tt(
+                site_code="CTG715",
+                received_at="2025-06-30T14:35:59+06:00",
+                caller="Customer",
+                issue="Power down",
+                created_by="456",
+            )
+        )
+        database.save_whatsapp_message(
+            source_chat_id="daily-group",
+            source_message_id="activity-1",
+            chat_type="group",
+            source_group_role="daily",
+            source_group_name="Daily Activity",
+            source_sender_id="employee-jid",
+            sender_name="Rafi Ahmed",
+            received_at="2025-06-30T09:00:00+00:00",
+            message_text="Rafi at CTG715 15:00 work completed",
+            site_codes=["CTG715"],
+            extracted={"employee": "Rafi Ahmed", "completed": True},
+            extraction_provider=None,
+            is_relevant=True,
+        )
+        self.assertEqual(
+            database.update_tt_from_activity(
+                "CTG0715",
+                "2025-06-30T09:00:00+00:00",
+                arrival_at="2025-06-30T09:00:00+00:00",
+                activity="work completed",
+                activity_employee_name="Rafi Ahmed",
+            ),
+            1,
+        )
+        self.assertEqual(
+            database.mark_metro_tt_completed(
+                "daily-group",
+                "activity-1",
+                ["CTG715"],
+                "2025-06-30T09:00:00+00:00",
+                "Rafi Ahmed",
+            ),
+            (True, 1),
+        )
+        tickets, messages = database.get_tt_site_history("CTG715", "2025-06-30")
+        self.assertEqual(len(tickets), 1)
+        self.assertEqual(tickets[0]["activity_employee_name"], "Rafi Ahmed")
+        self.assertEqual(tickets[0]["employee_name"], "Rafi Ahmed")
+        self.assertEqual(tickets[0]["status"], "completed")
+        self.assertEqual(tickets[0]["completion_minutes"], 25)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("work completed", messages[0]["message_text"])
+
+    def test_ai_extraction_falls_back_and_rejects_unsupported_claims(self) -> None:
+        message = "PGA CTG715 power alarm at 14:30"
+        provider_result = {
+            "tt_type": "PGA",
+            "issue": "power alarm",
+            "activity": "completed",
+            "employee": "Unknown Employee",
+            "arrival_time": "14:30",
+            "completed": True,
+            "evidence": {
+                "tt_type": "PGA",
+                "issue": "power alarm",
+                "activity": "completed",
+                "employee": "Unknown Employee",
+                "arrival_time": "at 14:30",
+                "completed": "completed",
+            },
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GEMINI_API_KEY": "",
+                    "GEMINI-api": "test-gemini",
+                    "OPENROUTER_API_KEY": "test-openrouter",
+                },
+            ),
+            patch.object(
+                tt_extractor,
+                "_request_gemini",
+                side_effect=OSError("provider unavailable"),
+            ),
+            patch.object(
+                tt_extractor,
+                "_request_openrouter",
+                return_value=provider_result,
+            ),
+        ):
+            extracted, provider = tt_extractor.extract_message(message, ["CTG715"])
+        self.assertEqual(provider, "OpenRouter")
+        self.assertEqual(extracted["tt_type"], "PGA")
+        self.assertEqual(extracted["issue"], "power alarm")
+        self.assertEqual(extracted["arrival_time"], "14:30")
+        self.assertEqual(extracted["employee"], "")
+        self.assertEqual(extracted["activity"], "")
+        self.assertFalse(extracted["completed"])
+        self.assertEqual(
+            tt_worker._arrival_timestamp("14:30", "2025-06-30T09:00:00+00:00"),
+            "2025-06-30T14:30:00+06:00",
+        )
+        self.assertFalse(tt_extractor.is_explicit_completion("Work is not done", True))
+        self.assertTrue(tt_extractor.is_explicit_completion("Work completed"))
+
+    def test_legacy_gemini_key_is_read_from_env_file_without_dotenv_parsing(self) -> None:
+        legacy_env = Path(self.temp_dir.name) / "legacy.env"
+        legacy_env.write_text("GEMINI-api=fixture-key\n", encoding="utf-8")
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GEMINI_API_KEY": "",
+                    "GEMINI-api": "",
+                    "OPENROUTER_API_KEY": "",
+                },
+            ),
+            patch.object(tt_extractor, "ENV_FILE", legacy_env),
+            patch.object(tt_extractor, "_request_gemini", return_value={}) as request,
+        ):
+            extracted, provider = tt_extractor.extract_message("PGA CTG715", ["CTG715"])
+        self.assertEqual(provider, "Gemini")
+        self.assertEqual(extracted["issue"], "")
+        self.assertEqual(request.call_args.args[2], "fixture-key")
 
     def test_legacy_message_unique_constraint_migrates_without_losing_tt(self) -> None:
         legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
@@ -321,9 +1027,13 @@ class BotFeatureTests(unittest.TestCase):
             self.assertEqual(database.ingest_tt_records(new_records), new_records)
             with database.connect() as connection:
                 rows = connection.execute(
-                    "SELECT site_code FROM tt_records ORDER BY site_code"
+                    "SELECT site_code, source_group_role, sending_at, completed_at "
+                    "FROM tt_records ORDER BY site_code"
                 ).fetchall()
             self.assertEqual([row["site_code"] for row in rows], ["CTG0001", "CTG0002"])
+            self.assertEqual(rows[0]["source_group_role"], "legacy")
+            self.assertIsNone(rows[0]["sending_at"])
+            self.assertIsNone(rows[0]["completed_at"])
 
     def test_password_change_persists_with_private_file_permissions(self) -> None:
         env_path = Path(self.temp_dir.name) / ".env"

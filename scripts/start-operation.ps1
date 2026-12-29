@@ -55,6 +55,31 @@ function Get-FileHashValue([string[]]$Paths) {
     return ($parts -join ':')
 }
 
+function Wait-ServiceReady([string]$Name, [int]$ProcessId) {
+    $logPath = Join-Path $LogsDir "$Name-$(Get-Date -Format 'yyyy-MM-dd').log"
+    $readyPattern = switch ($Name) {
+        'bot' { 'Run polling for bot @' }
+        'whatsapp' {
+            'WhatsApp QR is available to the Master Admin in Telegram\.|WhatsApp connected \(listen-only\)\.'
+        }
+    }
+
+    for ($check = 0; $check -lt 90; $check++) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
+        if (-not $process) {
+            return $false
+        }
+        if (Test-Path -LiteralPath $logPath) {
+            $ready = Select-String -LiteralPath $logPath -Pattern "\[PID:$ProcessId\].*($readyPattern)" -Quiet -ErrorAction SilentlyContinue
+            if ($ready) {
+                return $true
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
 function Start-ServiceWindow([string]$Name, [string]$PythonPath) {
     $pidPath = Join-Path $RuntimeDir "$Name.supervisor.pid"
     if (Test-Path -LiteralPath $pidPath) {
@@ -62,7 +87,7 @@ function Start-ServiceWindow([string]$Name, [string]$PythonPath) {
         $existing = Get-CimInstance Win32_Process -Filter "ProcessId = $savedPid" -ErrorAction SilentlyContinue
         if ($existing -and $existing.CommandLine -match 'run-service\.ps1' -and $existing.CommandLine -match "-Service\s+$Name(\s|$)") {
             Write-Host "ℹ️ $Name আগেই চালু আছে। STOP.bat দিয়ে বন্ধ করে আবার শুরু করুন।" -ForegroundColor Yellow
-            return
+            return $true
         }
         Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
     }
@@ -84,11 +109,15 @@ function Start-ServiceWindow([string]$Name, [string]$PythonPath) {
         }
     }
     if ($supervisorStarted) {
-        Write-Host "✅ $Name window চালু হয়েছে (PID $($window.Id)); log window-তে দেখুন।" -ForegroundColor Green
+        if (Wait-ServiceReady $Name $window.Id) {
+            Write-Host "✅ $Name service ready (PID $($window.Id))." -ForegroundColor Green
+            return $true
+        }
+        Write-Host "❌ $Name service ৯০ সেকেন্ডে ready হয়নি। $LogsDir-এর log দেখুন।" -ForegroundColor Red
+        return $false
     }
-    else {
-        Write-Host "❌ $Name window শুরু হয়নি। root-এর logs folder দেখুন।" -ForegroundColor Red
-    }
+    Write-Host "❌ $Name window শুরু হয়নি। $LogsDir-এর log দেখুন।" -ForegroundColor Red
+    return $false
 }
 
 Set-Location $Root
@@ -233,6 +262,10 @@ else {
 
 Write-Host ''
 Write-Host '✅ Python ও Node setup সম্পন্ন। নিচের আলাদা window-তে live log দেখুন।' -ForegroundColor Green
-Start-ServiceWindow 'bot' $venvPython
-Start-ServiceWindow 'whatsapp' $venvPython
+if (-not (Start-ServiceWindow 'bot' $venvPython)) {
+    Stop-WithMessage 'Telegram bot polling শুরু হয়নি। Log ঠিক করে START.bat আবার চালান।'
+}
+if (-not (Start-ServiceWindow 'whatsapp' $venvPython)) {
+    Stop-WithMessage 'WhatsApp bridge ready হয়নি। Log দেখে সমস্যা ঠিক করুন।'
+}
 Write-Host 'ℹ️ WhatsApp connected status QR scan-এর পর bridge window-তে দেখা যাবে।' -ForegroundColor Cyan

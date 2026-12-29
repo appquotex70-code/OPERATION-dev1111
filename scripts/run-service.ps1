@@ -13,12 +13,15 @@ $RuntimeDir = Join-Path $Root 'runtime'
 $LogsDir = Join-Path $Root 'logs'
 $PidFile = Join-Path $RuntimeDir "$Service.supervisor.pid"
 $script:PrintingQr = $false
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
 New-Item -ItemType Directory -Force -Path $RuntimeDir, $LogsDir | Out-Null
 Set-Content -LiteralPath $PidFile -Value $PID -Encoding ASCII
 
 function Write-ServiceLog([string]$Line) {
     $dailyLog = Join-Path $LogsDir "$Service-$(Get-Date -Format 'yyyy-MM-dd').log"
-    $formatted = "$(Get-Date -Format 'HH:mm:ss') $Line"
+    $formatted = "$(Get-Date -Format 'HH:mm:ss') [PID:$PID] $Line"
     Write-Host $formatted
     Add-Content -LiteralPath $dailyLog -Value $formatted -Encoding UTF8
 }

@@ -14,5 +14,7 @@ android
 bot/data
 logs
 runtime
+!ON AIR SITES DETAILS _250630.xlsx
+!TT Traker .xlsx
 START.bat
 STOP.bat
