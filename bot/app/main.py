@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import logging
 import math
@@ -32,6 +33,8 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 from openpyxl.utils.exceptions import InvalidFileException
+from app.embedded_import import load_embedded_data
+from app.site_management_system import System, multi_search, split_codes
 from app.config import Settings, load_settings, update_password
 from app.database import (
     BANGLADESH_TIMEZONE,
@@ -309,6 +312,30 @@ class PasswordMessageCleanup:
         await self._delete_message(bot, message.chat.id, message.message_id)
 
 
+async def start_health_server() -> None:
+    """Render Web Service-এর port check-এর জন্য ছোট HTTP server।"""
+    port = os.getenv("PORT", "").strip()
+    if not port:
+        return
+
+    async def reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await asyncio.wait_for(reader.read(1024), timeout=5)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            await writer.drain()
+        except (asyncio.TimeoutError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    await asyncio.start_server(reply, "0.0.0.0", int(port))
+
+
+@functools.lru_cache(maxsize=1)
+def full_site_system() -> System:
+    return System()
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -322,6 +349,10 @@ async def main() -> None:
     imported_key_count = ensure_site_keys_data_loaded()
     if imported_key_count:
         logging.info("Site key workbook records processed: %s.", imported_key_count)
+    embedded_sites, embedded_keys = load_embedded_data()
+    if embedded_sites or embedded_keys:
+        logging.info("Embedded data loaded: %s sites, %s keys.", embedded_sites, embedded_keys)
+    await start_health_server()
     logging.info("OPERATION Telegram bot database ready; starting polling.")
     bot = Bot(token=settings.bot_token)
     status_bot = Bot(token=settings.bot_token)
@@ -810,6 +841,22 @@ async def main() -> None:
     )
     async def slash_command(message: Message, state: FSMContext) -> None:
         await route_command(message, state)
+
+    @dispatcher.message(Command("find"))
+    async def find_full_details(message: Message, state: FSMContext) -> None:
+        if not has_role(message.from_user.id, "admin", authenticated_roles):
+            await message.answer("আগে /admin দিয়ে প্রবেশ করুন।")
+            return
+        await state.clear()
+        parts = (message.text or "").split(maxsplit=1)
+        codes = split_codes(parts[1]) if len(parts) == 2 else []
+        if not codes or len(codes) > 20:
+            await message.answer("১ থেকে ২০টি code দিন, যেমন: /find CTG1180 CTG907")
+            return
+        report = await asyncio.to_thread(multi_search, full_site_system(), " ".join(codes))
+        await message.answer_document(
+            BufferedInputFile(report.encode("utf-8"), filename="site-details.txt")
+        )
 
     @dispatcher.message(F.text == "🌐 Language")
     async def choose_language(message: Message, state: FSMContext) -> None:
@@ -2551,6 +2598,7 @@ async def main() -> None:
             BotCommand(command="language", description="ভাষা বাছাই"),
             BotCommand(command="site", description="সাইট খুঁজুন"),
             BotCommand(command="key", description="চাবি খুঁজুন"),
+            BotCommand(command="find", description="সাইটের সব তথ্য"),
             BotCommand(command="tt", description="TT তালিকা"),
             BotCommand(command="attendance", description="Attendance মেনু"),
             BotCommand(command="sitecodeadd", description="সাইট কোড যোগ"),

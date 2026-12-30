@@ -545,10 +545,15 @@ const connect = async () => {
   socket.ev.on('creds.update', saveCreds);
   socket.ev.on('connection.update', (update) => {
     if (update.qr) {
-      console.log('\nWhatsApp-এ scan করার জন্য QR কোড:');
-      console.log('OPERATION_QR_OUTPUT_BEGIN');
-      qrcode.generate(update.qr, { small: true });
-      console.log('OPERATION_QR_OUTPUT_END');
+      // Server log-এ QR ছাপানো হয় না: log দেখতে পেলে যে কেউ device link করতে পারত।
+      if (process.env.RENDER === 'true') {
+        console.log('New WhatsApp QR ready. Telegram bot-এ /whatsappconnect দিন।');
+      } else {
+        console.log('\nWhatsApp-এ scan করার জন্য QR কোড:');
+        console.log('OPERATION_QR_OUTPUT_BEGIN');
+        qrcode.generate(update.qr, { small: true });
+        console.log('OPERATION_QR_OUTPUT_END');
+      }
       queueStateUpdate(() => saveQrForTelegram(update.qr));
     }
 
@@ -583,11 +588,11 @@ const connect = async () => {
         ),
       );
       if (statusCode === DisconnectReason.loggedOut) {
-        stopping = true;
-        console.error(
-          'WhatsApp session logged out. Listener বন্ধ; session মুছে না ফেলে কারণ যাচাই করুন এবং প্রয়োজন হলে পুনরায় QR scan করুন।',
-        );
-        process.exitCode = 1;
+        console.error('WhatsApp session logged out. পুরনো session সরিয়ে নতুন QR তৈরি হচ্ছে।');
+        rename(authDirectory, `${authDirectory}.logged-out-${Date.now()}`)
+          .then(() => mkdir(authDirectory, { recursive: true, mode: 0o700 }))
+          .then(scheduleReconnect)
+          .catch((error) => console.error('Session reset করা যায়নি:', error));
         return;
       }
       scheduleReconnect();

@@ -3,7 +3,7 @@ from copy import copy
 from datetime import date, datetime
 from pathlib import Path
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 
 from app.database import BANGLADESH_TIMEZONE, get_tt_tracking_summary
 
@@ -169,6 +169,26 @@ def _append_legacy_tracker_rows(workbook, records: list[dict]) -> None:
             sheet.cell(row_number, column, value)
 
 
+TRACKER_HEADERS = {
+    "BL Traker": ("Date", "Site Code", "Sender", "Time", "Work Type", "Issue", "Remarks"),
+    "KTBL Traker": ("Date", "Site Code", "Site Name", "Time", "Arrival", "Work Type", "Issue", "Employee", "Status"),
+    "STL Traker": ("Date", "Site Code", "Site Name", "Time", "Work Type", "Issue", "Remarks"),
+}
+
+
+def _blank_tracker() -> Workbook:
+    """Original template না থাকলে সাধারণ format-এ tracker বানায়।"""
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    for title, headers in TRACKER_HEADERS.items():
+        sheet = workbook.create_sheet(title)
+        sheet.append(headers)
+        sheet.freeze_panes = "A2"
+        for index in range(len(headers)):
+            sheet.column_dimensions[chr(ord("A") + index)].width = 18
+    return workbook
+
+
 def generate_tt_tracker(
     report_date: date,
     *,
@@ -177,15 +197,15 @@ def generate_tt_tracker(
     output_path: Path | None = None,
 ) -> Path:
     """টেমপ্লেট না বদলে নির্দিষ্ট দিনের TT ও ট্র্যাকিং রিপোর্ট কপি তৈরি করুন।"""
-    if not TRACKER_TEMPLATE.is_file():
-        raise FileNotFoundError(f"TT tracker template not found: {TRACKER_TEMPLATE}")
     summary = get_tt_tracking_summary(
         report_date.isoformat(), start_time=start_time, end_time=end_time
     )
     if output_path is None:
         output_path = _report_directory() / f"TT Tracker - {report_date.isoformat()}.xlsx"
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    workbook = load_workbook(TRACKER_TEMPLATE)
+    workbook = (
+        load_workbook(TRACKER_TEMPLATE) if TRACKER_TEMPLATE.is_file() else _blank_tracker()
+    )
     try:
         _append_legacy_tracker_rows(workbook, summary["records"])
         workbook.save(output_path)
