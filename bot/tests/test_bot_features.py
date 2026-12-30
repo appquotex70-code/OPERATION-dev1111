@@ -470,6 +470,24 @@ class BotFeatureTests(unittest.TestCase):
         self.assertEqual(edited_site["district"], "Chattogram")
         self.assertEqual(edited_site["thana"], "Panchlaish")
 
+    def test_startup_key_import_loads_formatted_site_codes(self) -> None:
+        workbook_path = Path(self.temp_dir.name) / "keys.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Chittagong"
+        sheet.append(["Site Code", "Key Profile", "Keys Location on the Board"])
+        sheet.append(["CTG_X0715", "Abloy_212+Roof Local", 2.11])
+        workbook.save(workbook_path)
+
+        imported = import_excel.ensure_site_keys_data_loaded(workbook_path)
+
+        self.assertEqual(imported, 1)
+        keys = database.get_site_keys("CTG0715")
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0]["site_code"], "CTG_X0715")
+        self.assertEqual(keys[0]["key_details"], "Abloy_212+Roof Local")
+        self.assertEqual(keys[0]["board_location"], "2.11")
+
     def test_manual_and_whatsapp_attendance_are_deduplicated_per_employee_day(self) -> None:
         database.add_employee("EMP001", "Test Employee")
         database.add_employee("EMP002", "Absent Employee")

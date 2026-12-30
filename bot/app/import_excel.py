@@ -1,4 +1,5 @@
 import argparse
+import logging
 import os
 import re
 from io import BytesIO
@@ -144,6 +145,7 @@ def ensure_site_area_data_loaded(workbook_path: Path | None = None) -> int:
         or Path(__file__).resolve().parents[2] / "ON AIR SITES DETAILS _250630.xlsx"
     )
     if not source.is_file():
+        logging.warning("Site workbook not found: %s", source)
         return 0
     return import_sites(source, update_existing=False)
 
@@ -220,6 +222,19 @@ def import_keys(workbook_path: Path) -> int:
             imported,
         )
     return len(imported)
+
+
+def ensure_site_keys_data_loaded(workbook_path: Path | None = None) -> int:
+    """Configured key workbook থেকে site key data DB-তে লোড করুন।"""
+    initialize_database()
+    source = workbook_path or Path(
+        os.getenv("KEY_WORKBOOK_PATH", "").strip()
+        or Path(__file__).resolve().parents[2] / ".xlsx"
+    )
+    if not source.is_file():
+        logging.warning("Site key workbook not found: %s", source)
+        return 0
+    return import_keys(source)
 
 
 def main() -> None:

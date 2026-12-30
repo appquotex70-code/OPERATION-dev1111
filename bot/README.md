@@ -54,8 +54,10 @@ site ID, address, O&M office, district, and thana. It reads the recognized
 key-list tabs from the second workbook and indexes entries by site code.
 Re-running the importer updates existing site rows and avoids duplicate key
 rows. On startup, missing site codes and district/thana metadata are imported
-automatically from `ON AIR SITES DETAILS _250630.xlsx`; existing site details
-are preserved.
+from `ON AIR SITES DETAILS _250630.xlsx`; existing site details are preserved.
+Key-list entries are also imported from `.xlsx` on startup. Set
+`SITE_WORKBOOK_PATH` and `KEY_WORKBOOK_PATH` to the workbook locations when
+they are not in the repository root.
 
 The SQLite file is created at `bot/data/operation.db` by default. Override its
 location with `DATABASE_PATH` in `.env`.

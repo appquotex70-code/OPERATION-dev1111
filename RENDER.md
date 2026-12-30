@@ -27,12 +27,13 @@ worker; the Blueprint uses the `starter` plan and a 1 GB disk.
    Master Admin menu to upload the site/key workbooks; the workbooks themselves
    are deliberately excluded from the Docker image and Git.
 
-The Docker build does not require either workbook. To enable site-area imports
-and TT Tracker downloads on Render, securely place the original workbooks on the
-persistent disk at `/var/data/ON AIR SITES DETAILS _250630.xlsx` and
-`/var/data/TT Traker .xlsx`. The Blueprint configures `SITE_WORKBOOK_PATH` and
-`TT_TRACKER_TEMPLATE_PATH` to those paths. Do not commit the workbooks; the
-tracker download needs the original template to preserve its format.
+The Docker build does not require the workbooks. To enable automatic site and
+key imports and TT Tracker downloads on Render, securely place the original
+workbooks on the persistent disk at `/var/data/ON AIR SITES DETAILS _250630.xlsx`,
+`/var/data/.xlsx`, and `/var/data/TT Traker .xlsx`. The Blueprint configures
+`SITE_WORKBOOK_PATH`, `KEY_WORKBOOK_PATH`, and `TT_TRACKER_TEMPLATE_PATH` to
+those paths. Do not commit the workbooks; the tracker download needs the
+original template to preserve its format.
 
 The worker receives code updates from the connected branch. Render's logs
 collect the bot and bridge output; restart or reconnect events can be checked

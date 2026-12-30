@@ -24,6 +24,8 @@ services:
         value: /var/data/operation.db
       - key: SITE_WORKBOOK_PATH
         value: /var/data/ON AIR SITES DETAILS _250630.xlsx
+      - key: KEY_WORKBOOK_PATH
+        value: /var/data/.xlsx
       - key: TT_TRACKER_TEMPLATE_PATH
         value: /var/data/TT Traker .xlsx
       - key: WHATSAPP_SESSION_DIR

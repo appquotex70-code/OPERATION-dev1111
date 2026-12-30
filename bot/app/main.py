@@ -66,7 +66,12 @@ from app.database import (
     update_employee_profile,
     update_site_key,
 )
-from app.import_excel import ensure_site_area_data_loaded, import_keys, import_sites
+from app.import_excel import (
+    ensure_site_area_data_loaded,
+    ensure_site_keys_data_loaded,
+    import_keys,
+    import_sites,
+)
 from app.keyboards import (
     admin_keyboard,
     attendance_employee_keyboard,
@@ -313,7 +318,10 @@ async def main() -> None:
     initialize_database()
     imported_site_count = ensure_site_area_data_loaded()
     if imported_site_count:
-        logging.info("Site area metadata imported: %s site records.", imported_site_count)
+        logging.info("Site workbook records imported or updated: %s.", imported_site_count)
+    imported_key_count = ensure_site_keys_data_loaded()
+    if imported_key_count:
+        logging.info("Site key workbook records processed: %s.", imported_key_count)
     logging.info("OPERATION Telegram bot database ready; starting polling.")
     bot = Bot(token=settings.bot_token)
     status_bot = Bot(token=settings.bot_token)
@@ -996,7 +1004,7 @@ async def main() -> None:
         try:
             qr_status, qr_path = load_whatsapp_qr()
             for _ in range(8):
-                if qr_status not in {"not_ready", "starting"}:
+                if qr_status not in {"not_ready", "starting", "expired"}:
                     break
                 await asyncio.sleep(0.5)
                 qr_status, qr_path = load_whatsapp_qr()
