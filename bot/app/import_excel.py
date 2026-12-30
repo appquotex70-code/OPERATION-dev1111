@@ -33,7 +33,7 @@ def parse_coordinate(value: Any) -> float | None:
         return None
 
 
-def import_sites(workbook_path: Path) -> int:
+def import_sites(workbook_path: Path, *, update_existing: bool = True) -> int:
     """মূল site workbook-এর Sites tab থেকে 2G/4G code ও অবস্থান নিন।"""
     workbook = load_xlsx(workbook_path)
     try:
@@ -100,30 +100,44 @@ def import_sites(workbook_path: Path) -> int:
     finally:
         workbook.close()
 
+    conflict_action = (
+        """
+        ON CONFLICT(site_code) DO UPDATE SET
+            site_name = excluded.site_name,
+            address = excluded.address,
+            latitude = excluded.latitude,
+            longitude = excluded.longitude,
+            office = excluded.office,
+            district = excluded.district,
+            thana = excluded.thana,
+            source_sheet = excluded.source_sheet
+        """
+        if update_existing
+        else """
+        ON CONFLICT(site_code) DO UPDATE SET
+            district = COALESCE(NULLIF(sites.district, ''), NULLIF(excluded.district, ''), sites.district),
+            thana = COALESCE(NULLIF(sites.thana, ''), NULLIF(excluded.thana, ''), sites.thana)
+        WHERE
+            (COALESCE(sites.district, '') = '' AND COALESCE(excluded.district, '') <> '')
+            OR (COALESCE(sites.thana, '') = '' AND COALESCE(excluded.thana, '') <> '')
+        """
+    )
     with connect() as connection:
-        connection.executemany(
-            """
+        cursor = connection.executemany(
+            f"""
             INSERT INTO sites
                 (site_code, site_name, address, latitude, longitude, office,
                  district, thana, source_sheet)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(site_code) DO UPDATE SET
-                site_name = excluded.site_name,
-                address = excluded.address,
-                latitude = excluded.latitude,
-                longitude = excluded.longitude,
-                office = excluded.office,
-                district = excluded.district,
-                thana = excluded.thana,
-                source_sheet = excluded.source_sheet
+            {conflict_action}
             """,
             records.values(),
         )
-    return len(records)
+    return cursor.rowcount
 
 
 def ensure_site_area_data_loaded(workbook_path: Path | None = None) -> int:
-    """প্রথম bot startup-এ site workbook-এর district/thana DB-তে লোড করুন।"""
+    """Site workbook থেকে missing site ও area metadata DB-তে লোড করুন।"""
     initialize_database()
     source = workbook_path or Path(
         os.getenv("SITE_WORKBOOK_PATH", "").strip()
@@ -131,16 +145,7 @@ def ensure_site_area_data_loaded(workbook_path: Path | None = None) -> int:
     )
     if not source.is_file():
         return 0
-    with connect() as connection:
-        metadata_count = connection.execute(
-            """
-            SELECT COUNT(*) FROM sites
-            WHERE COALESCE(district, '') <> '' OR COALESCE(thana, '') <> ''
-            """
-        ).fetchone()[0]
-    if metadata_count:
-        return 0
-    return import_sites(source)
+    return import_sites(source, update_existing=False)
 
 
 KEY_COLUMNS = {

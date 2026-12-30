@@ -53,8 +53,9 @@ The importer reads the `Sites` tab for 2G/4G site codes, coordinates, generic
 site ID, address, O&M office, district, and thana. It reads the recognized
 key-list tabs from the second workbook and indexes entries by site code.
 Re-running the importer updates existing site rows and avoids duplicate key
-rows. On startup, missing district/thana metadata is imported automatically
-from `ON AIR SITES DETAILS _250630.xlsx` for TT area reports.
+rows. On startup, missing site codes and district/thana metadata are imported
+automatically from `ON AIR SITES DETAILS _250630.xlsx`; existing site details
+are preserved.
 
 The SQLite file is created at `bot/data/operation.db` by default. Override its
 location with `DATABASE_PATH` in `.env`.

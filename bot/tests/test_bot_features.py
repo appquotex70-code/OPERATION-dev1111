@@ -14,7 +14,9 @@ from unittest.mock import patch
 
 from aiogram.methods import SendMessage
 from aiogram.types import Chat, Message
+from openpyxl import Workbook
 from app import attendance_worker, config, database, employee_sync_worker, tt_worker
+from app import import_excel
 from app import tt_tracking_worker
 from app import tt_extractor
 from app import whatsapp_qr
@@ -377,6 +379,96 @@ class BotFeatureTests(unittest.TestCase):
         )
         self.assertEqual(imported_key["source_sheet"], "Excel")
         self.assertEqual(imported_key["board_location"], "Edited imported location")
+
+    def test_startup_site_import_adds_missing_sites_without_overwriting_edits(self) -> None:
+        workbook_path = Path(self.temp_dir.name) / "sites.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Sites"
+        sheet.append(
+            [
+                "Generic ID",
+                "2G Site code",
+                "4G site code",
+                "Address",
+                "LAT",
+                "LONG",
+                "O&M Office",
+                "District",
+                "Thana",
+            ]
+        )
+        sheet.append(
+            [
+                "New site",
+                "CTG1180",
+                None,
+                "New address",
+                22.3,
+                91.8,
+                "Chattogram",
+                "Chattogram",
+                "Panchlaish",
+            ]
+        )
+        sheet.append(
+            [
+                "Old workbook name",
+                None,
+                "CTG_X0715",
+                "Old workbook address",
+                22.4,
+                91.9,
+                "Chattogram",
+                "Chattogram",
+                "Panchlaish",
+            ]
+        )
+        workbook.save(workbook_path)
+
+        with database.connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO sites (
+                    site_code, site_name, address, latitude, longitude, district,
+                    thana, source_sheet
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        "CTG_X0001",
+                        "Existing site",
+                        "Existing address",
+                        22.5,
+                        91.7,
+                        "Chattogram",
+                        "Panchlaish",
+                        "Sites",
+                    ),
+                    (
+                        "CTG_X0715",
+                        "Admin-edited name",
+                        "Admin-edited address",
+                        22.6,
+                        91.6,
+                        None,
+                        None,
+                        "Sites",
+                    ),
+                ],
+            )
+
+        imported = import_excel.ensure_site_area_data_loaded(workbook_path)
+
+        self.assertEqual(imported, 2)
+        new_site = database.get_site("CTG1180")
+        self.assertEqual(new_site["site_name"], "New site")
+        self.assertEqual(new_site["thana"], "Panchlaish")
+        edited_site = database.get_site("CTG0715")
+        self.assertEqual(edited_site["site_name"], "Admin-edited name")
+        self.assertEqual(edited_site["address"], "Admin-edited address")
+        self.assertEqual(edited_site["district"], "Chattogram")
+        self.assertEqual(edited_site["thana"], "Panchlaish")
 
     def test_manual_and_whatsapp_attendance_are_deduplicated_per_employee_day(self) -> None:
         database.add_employee("EMP001", "Test Employee")
