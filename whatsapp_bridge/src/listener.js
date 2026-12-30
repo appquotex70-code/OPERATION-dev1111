@@ -520,12 +520,14 @@ const scheduleReconnect = () => {
     reconnectTimer = undefined;
     connect().catch((error) => {
       console.error('WhatsApp connection setup failed:', error);
+      queueStateUpdate(() => clearQrAndSetStatus('disconnected'));
       scheduleReconnect();
     });
   }, delay);
 };
 
 const connect = async () => {
+  queueStateUpdate(() => clearQrAndSetStatus('starting'));
   const { state, saveCreds } = await useMultiFileAuthState(authDirectory);
   const socket = makeWASocket({
     auth: state,
@@ -631,6 +633,7 @@ if (!selectedGroupId && !configuredBlGroup && !configuredMetroGroup) {
 }
 connect().catch((error) => {
   console.error('WhatsApp connection setup failed:', error);
+  queueStateUpdate(() => clearQrAndSetStatus('disconnected'));
   scheduleReconnect();
 });
 

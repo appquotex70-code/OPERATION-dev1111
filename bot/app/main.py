@@ -15,7 +15,6 @@ from zipfile import BadZipFile
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
-from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -31,11 +30,8 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
 )
 from openpyxl.utils.exceptions import InvalidFileException
-from pydantic import BaseModel
-
 from app.config import Settings, load_settings, update_password
 from app.database import (
     BANGLADESH_TIMEZONE,
@@ -94,6 +90,11 @@ from app.keyboards import (
 )
 from app.whatsapp_qr import load_whatsapp_qr
 from app.tt_reporting import generate_tt_export, generate_tt_tracker
+from app.localization import (
+    LocalizationRequestMiddleware,
+    LocalizedButtonInputMiddleware,
+    translate_text,
+)
 
 
 class LoginFlow(StatesGroup):
@@ -236,26 +237,7 @@ def format_attendance_time(value: str) -> str:
     return timestamp.astimezone(BANGLADESH_TIMEZONE).strftime("%Y-%m-%d %H:%M")
 
 
-class ScreenReplacementMiddleware(BaseRequestMiddleware):
-    """প্রতি chat-এ text screen আগের bot message edit করে দেখান।"""
-
-    def __init__(self, cleanup: "ChatCleanupMiddleware | None" = None) -> None:
-        self._screens: dict[tuple[int, int | None], tuple[Message, str | None, str]] = {}
-        self.cleanup = cleanup
-
-    @staticmethod
-    def _markup_details(markup: BaseModel | None) -> tuple[str | None, str]:
-        if markup is None:
-            return None, "none"
-        signature = markup.model_dump_json(exclude_defaults=True)
-        if isinstance(markup, InlineKeyboardMarkup):
-            return signature, "inline"
-        if isinstance(markup, ReplyKeyboardMarkup):
-            return signature, "reply"
-        if isinstance(markup, ReplyKeyboardRemove):
-            return signature, "remove"
-        return signature, "other"
-
+class BotMessageMiddleware(BaseRequestMiddleware):
     @staticmethod
     def _with_navigation(markup):
         back_home = [
@@ -302,157 +284,24 @@ class ScreenReplacementMiddleware(BaseRequestMiddleware):
                 update={"reply_markup": self._with_navigation(method.reply_markup)}
             )
         if (
-            isinstance(method, SendPhoto)
+            isinstance(method, SendMessage)
             and isinstance(method.chat_id, int)
             and method.chat_id > 0
         ):
-            result = await make_request(bot, method)
-            if isinstance(result, Message) and self.cleanup:
-                key = (method.chat_id, method.message_thread_id)
-                self.cleanup.record_bot_message(key, result.message_id)
-            return result
-        if (
-            not isinstance(method, SendMessage)
-            or not isinstance(method.chat_id, int)
-            or method.chat_id <= 0
-        ):
-            return await make_request(bot, method)
-
-        chat_id = method.chat_id
-        screen_key = (chat_id, method.message_thread_id)
-        decorated_method = method.model_copy(
-            update={"text": decorate_bot_text(method.text)}
-        )
-        new_signature, new_kind = self._markup_details(method.reply_markup)
-        previous = self._screens.get(screen_key)
-        if previous is not None:
-            previous_message, previous_signature, previous_kind = previous
-            keyboard_changed = (
-                new_kind == "reply" and new_signature != previous_signature
+            method = method.model_copy(
+                update={"text": decorate_bot_text(method.text)}
             )
-            must_send_new_message = new_kind in {"remove", "other"} or keyboard_changed
-            if not must_send_new_message:
-                edit_markup = method.reply_markup
-                if new_kind != "inline":
-                    edit_markup = (
-                        InlineKeyboardMarkup(inline_keyboard=[])
-                        if previous_kind == "inline"
-                        else None
-                    )
-                try:
-                    result = await make_request(
-                        bot,
-                        EditMessageText(
-                            chat_id=chat_id,
-                            message_id=previous_message.message_id,
-                            text=decorated_method.text,
-                            parse_mode=method.parse_mode,
-                            entities=method.entities,
-                            link_preview_options=method.link_preview_options,
-                            reply_markup=edit_markup,
-                        ),
-                    )
-                except TelegramBadRequest as error:
-                    if "message is not modified" in str(error).lower():
-                        return previous_message
-                    try:
-                        await make_request(
-                            bot,
-                            DeleteMessage(
-                                chat_id=chat_id,
-                                message_id=previous_message.message_id,
-                            ),
-                        )
-                    except TelegramBadRequest:
-                        logging.info("আগের Telegram screen মুছতে না পারলেও নতুনটি দেখানো হবে।")
-                else:
-                    if isinstance(result, Message):
-                        self._screens[screen_key] = (
-                            result,
-                            new_signature or previous_signature,
-                            new_kind if new_kind != "none" else previous_kind,
-                        )
-                        if self.cleanup:
-                            self.cleanup.record_bot_message(screen_key, result.message_id)
-                    return result
-            else:
-                try:
-                    await make_request(
-                        bot,
-                        DeleteMessage(
-                            chat_id=chat_id,
-                            message_id=previous_message.message_id,
-                        ),
-                    )
-                except TelegramBadRequest:
-                    logging.info("আগের Telegram screen মুছতে না পারলেও নতুনটি দেখানো হবে।")
+        return await make_request(bot, method)
 
-        result = await make_request(bot, decorated_method)
-        if isinstance(result, Message):
-            self._screens[screen_key] = (result, new_signature, new_kind)
-            if self.cleanup:
-                self.cleanup.record_bot_message(screen_key, result.message_id)
-        return result
-
-
-class ChatCleanupMiddleware(BaseMiddleware):
-    """প্রতি interaction-এর শেষ user/bot message pair ছাড়া আগের pair মুছে রাখে।"""
-
-    def __init__(self) -> None:
-        self._pairs: dict[
-            tuple[int, int | None],
-            tuple[int | None, list[int]],
-        ] = {}
-
-    @staticmethod
-    def _key(chat_id: int, thread_id: int | None) -> tuple[int, int | None]:
-        return (chat_id, thread_id)
-
+class PasswordMessageCleanup:
     async def _delete_message(self, bot: Bot, chat_id: int, message_id: int) -> None:
         try:
             await bot(DeleteMessage(chat_id=chat_id, message_id=message_id))
         except TelegramBadRequest:
             return
 
-    async def __call__(self, handler, event, data):
-        bot: Bot = data["bot"]
-        if isinstance(event, Message):
-            chat_id = event.chat.id
-            thread_id = event.message_thread_id
-            key = self._key(chat_id, thread_id)
-            previous_user_id, previous_bot_ids = self._pairs.get(key, (None, []))
-            if previous_user_id is not None:
-                await self._delete_message(bot, chat_id, previous_user_id)
-            for bot_message_id in dict.fromkeys(previous_bot_ids):
-                await self._delete_message(bot, chat_id, bot_message_id)
-            self._pairs[key] = (event.message_id, [])
-        elif isinstance(event, CallbackQuery) and event.message:
-            chat_id = event.message.chat.id
-            thread_id = event.message.message_thread_id
-            key = self._key(chat_id, thread_id)
-            previous_user_id, previous_bot_ids = self._pairs.get(key, (None, []))
-            if previous_user_id is not None:
-                await self._delete_message(bot, chat_id, previous_user_id)
-            for bot_message_id in dict.fromkeys(previous_bot_ids):
-                await self._delete_message(bot, chat_id, bot_message_id)
-            self._pairs[key] = (None, [])
-        return await handler(event, data)
-
-    def record_bot_message(
-        self,
-        key: tuple[int, int | None],
-        message_id: int,
-    ) -> None:
-        user_id, bot_ids = self._pairs.get(key, (None, []))
-        if message_id not in bot_ids:
-            bot_ids.append(message_id)
-        self._pairs[key] = (user_id, bot_ids)
-
     async def delete_password_message(self, bot: Bot, message: Message) -> None:
         await self._delete_message(bot, message.chat.id, message.message_id)
-        key = self._key(message.chat.id, message.message_thread_id)
-        _, bot_ids = self._pairs.get(key, (None, []))
-        self._pairs[key] = (None, bot_ids)
 
 
 async def main() -> None:
@@ -469,10 +318,11 @@ async def main() -> None:
     bot = Bot(token=settings.bot_token)
     status_bot = Bot(token=settings.bot_token)
     dispatcher = Dispatcher()
-    cleanup = ChatCleanupMiddleware()
-    bot.session.middleware(ScreenReplacementMiddleware(cleanup))
-    dispatcher.message.middleware(cleanup)
-    dispatcher.callback_query.middleware(cleanup)
+    password_cleanup = PasswordMessageCleanup()
+    bot.session.middleware(LocalizationRequestMiddleware())
+    bot.session.middleware(BotMessageMiddleware())
+    status_bot.session.middleware(LocalizationRequestMiddleware())
+    dispatcher.message.outer_middleware(LocalizedButtonInputMiddleware())
     authenticated_roles: dict[int, set[str]] = {}
     menu_stacks: dict[int, list[str]] = {}
     tt_status_tasks: dict[int, asyncio.Task] = {}
@@ -995,7 +845,7 @@ async def main() -> None:
 
     @dispatcher.message(LoginFlow.waiting_for_role_password)
     async def verify_role_password(message: Message, state: FSMContext) -> None:
-        await cleanup.delete_password_message(bot, message)
+        await password_cleanup.delete_password_message(bot, message)
         data = await state.get_data()
         role = data.get("role")
         pending_command = data.get("pending_command")
@@ -1107,7 +957,7 @@ async def main() -> None:
 
     @dispatcher.message(LoginFlow.waiting_for_master_password)
     async def verify_master_password(message: Message, state: FSMContext) -> None:
-        await cleanup.delete_password_message(bot, message)
+        await password_cleanup.delete_password_message(bot, message)
         data = await state.get_data()
         master_direct = data.get("master_direct", False)
         if not master_direct and "admin" not in authenticated_roles.get(message.from_user.id, set()):
@@ -1145,6 +995,11 @@ async def main() -> None:
 
         try:
             qr_status, qr_path = load_whatsapp_qr()
+            for _ in range(8):
+                if qr_status not in {"not_ready", "starting"}:
+                    break
+                await asyncio.sleep(0.5)
+                qr_status, qr_path = load_whatsapp_qr()
         except (OSError, RuntimeError, ValueError):
             logging.exception("Could not read the WhatsApp pairing QR.")
             await message.answer(
@@ -1156,7 +1011,8 @@ async def main() -> None:
             await message.answer("WhatsApp ইতিমধ্যে connected আছে।")
         elif qr_status == "logged_out":
             await message.answer(
-                "WhatsApp session logged out। START.bat দিয়ে bridge চালু করে আবার চেষ্টা করুন।"
+                "WhatsApp session logged out। Render worker restart করুন, "
+                "তারপর WhatsApp Connect আবার চাপুন।"
             )
         elif qr_status == "expired":
             await message.answer(
@@ -1170,10 +1026,20 @@ async def main() -> None:
                     "QR code দ্রুত expire হয়; না হলে WhatsApp Connect আবার চাপুন।"
                 ),
             )
+        elif qr_status == "starting":
+            await message.answer(
+                "WhatsApp bridge এখনো চালু হচ্ছে। কয়েক সেকেন্ড অপেক্ষা করে "
+                "WhatsApp Connect আবার চাপুন।"
+            )
+        elif qr_status == "disconnected":
+            await message.answer(
+                "WhatsApp bridge disconnected। Render logs-এ whatsapp-bridge "
+                "process ও connection error দেখুন।"
+            )
         else:
             await message.answer(
-                "WhatsApp QR এখনো ready নয়। Bridge চালু আছে কিনা দেখুন, "
-                "তারপর কিছুক্ষণ পরে আবার চাপুন।"
+                "WhatsApp bridge-এর status পাওয়া যায়নি। Latest Docker image deploy "
+                "হয়েছে এবং Supervisor-এ whatsapp-bridge RUNNING আছে কিনা যাচাই করুন।"
             )
 
     @dispatcher.message(F.text == "🛠 Normal Admin")
@@ -1868,10 +1734,21 @@ async def main() -> None:
     @dispatcher.callback_query(F.data.startswith("employee:"))
     async def show_employee_details(query: CallbackQuery) -> None:
         if not has_role(query.from_user.id, "admin", authenticated_roles):
-            await query.answer("Admin প্রবেশ প্রয়োজন।", show_alert=True)
+            await query.answer(
+                translate_text(
+                    "Admin প্রবেশ প্রয়োজন।",
+                    get_user_language(query.from_user.id),
+                ),
+                show_alert=True,
+            )
             return
         employee_id = query.data.partition(":")[2]
-        await query.answer("⏳ Employee details লোড হচ্ছে...")
+        await query.answer(
+            translate_text(
+                "⏳ Employee details লোড হচ্ছে...",
+                get_user_language(query.from_user.id),
+            )
+        )
         employee = get_employee(employee_id)
         if employee is None:
             await query.bot.send_message(
@@ -2213,19 +2090,34 @@ async def main() -> None:
         state: FSMContext,
     ) -> None:
         if not has_role(query.from_user.id, "admin", authenticated_roles):
-            await query.answer("Admin প্রবেশ প্রয়োজন।", show_alert=True)
+            await query.answer(
+                translate_text(
+                    "Admin প্রবেশ প্রয়োজন।",
+                    get_user_language(query.from_user.id),
+                ),
+                show_alert=True,
+            )
             return
         try:
             tt_id = int(query.data.partition(":")[2])
         except ValueError:
-            await query.answer("TT ID সঠিক নয়।", show_alert=True)
+            await query.answer(
+                translate_text("TT ID সঠিক নয়।", get_user_language(query.from_user.id)),
+                show_alert=True,
+            )
             return
         ticket = next(
             (item for item in get_active_tts() if item["tt_id"] == tt_id),
             None,
         )
         if ticket is None:
-            await query.answer("চালু TT পাওয়া যায়নি।", show_alert=True)
+            await query.answer(
+                translate_text(
+                    "চালু TT পাওয়া যায়নি।",
+                    get_user_language(query.from_user.id),
+                ),
+                show_alert=True,
+            )
             return
         await query.answer()
         await state.update_data(tt_id=tt_id)
@@ -2313,7 +2205,7 @@ async def main() -> None:
 
     @dispatcher.message(MasterFlow.waiting_for_new_password)
     async def save_new_password(message: Message, state: FSMContext) -> None:
-        await cleanup.delete_password_message(bot, message)
+        await password_cleanup.delete_password_message(bot, message)
         if not has_role(message.from_user.id, "master_admin", authenticated_roles):
             await state.clear()
             await message.answer("Master Admin প্রবেশ প্রয়োজন।")
@@ -2641,34 +2533,43 @@ async def main() -> None:
 
     logging.info("Telegram bot setup complete; starting long polling.")
     try:
+        commands = [
+            BotCommand(command="start", description="Main Menu"),
+            BotCommand(command="back", description="আগের মেনু"),
+            BotCommand(command="home", description="Main Menu"),
+            BotCommand(command="admin", description="Admin login"),
+            BotCommand(command="masteradmin", description="Master Admin login"),
+            BotCommand(command="employee", description="Employee login"),
+            BotCommand(command="language", description="ভাষা বাছাই"),
+            BotCommand(command="site", description="সাইট খুঁজুন"),
+            BotCommand(command="key", description="চাবি খুঁজুন"),
+            BotCommand(command="tt", description="TT তালিকা"),
+            BotCommand(command="attendance", description="Attendance মেনু"),
+            BotCommand(command="sitecodeadd", description="সাইট কোড যোগ"),
+            BotCommand(command="sitecodeedit", description="সাইট কোড এডিট"),
+            BotCommand(command="keyadd", description="চাবি যোগ"),
+            BotCommand(command="keyedit", description="চাবি এডিট"),
+            BotCommand(command="keychange", description="চাবি পরিবর্তন"),
+            BotCommand(command="passwordchange", description="পাসওয়ার্ড পরিবর্তন"),
+            BotCommand(command="excelupload", description="Excel আপলোড"),
+            BotCommand(command="whatsappconnect", description="WhatsApp Connect"),
+            BotCommand(command="ttstatus", description="TT Live Status"),
+            BotCommand(command="ttstop", description="TT Status বন্ধ"),
+            BotCommand(command="ttexport", description="TT Excel রিপোর্ট"),
+            BotCommand(command="ttsite", description="সাইট কোড দিয়ে TT খোঁজ"),
+            BotCommand(command="ttmanual", description="Manual TT যোগ"),
+            BotCommand(command="ttdownload", description="TT Tracker ডাউনলোড"),
+        ]
+        await bot.set_my_commands(commands)
         await bot.set_my_commands(
             [
-                BotCommand(command="start", description="Main Menu"),
-                BotCommand(command="back", description="আগের মেনু"),
-                BotCommand(command="home", description="Main Menu"),
-                BotCommand(command="admin", description="Admin login"),
-                BotCommand(command="masteradmin", description="Master Admin login"),
-                BotCommand(command="employee", description="Employee login"),
-                BotCommand(command="language", description="ভাষা বাছাই"),
-                BotCommand(command="site", description="সাইট খুঁজুন"),
-                BotCommand(command="key", description="চাবি খুঁজুন"),
-                BotCommand(command="tt", description="TT তালিকা"),
-                BotCommand(command="attendance", description="Attendance মেনু"),
-                BotCommand(command="sitecodeadd", description="সাইট কোড যোগ"),
-                BotCommand(command="sitecodeedit", description="সাইট কোড এডিট"),
-                BotCommand(command="keyadd", description="চাবি যোগ"),
-                BotCommand(command="keyedit", description="চাবি এডিট"),
-                BotCommand(command="keychange", description="চাবি পরিবর্তন"),
-                BotCommand(command="passwordchange", description="পাসওয়ার্ড পরিবর্তন"),
-                BotCommand(command="excelupload", description="Excel আপলোড"),
-                BotCommand(command="whatsappconnect", description="WhatsApp Connect"),
-                BotCommand(command="ttstatus", description="TT Live Status"),
-                BotCommand(command="ttstop", description="TT Status বন্ধ"),
-                BotCommand(command="ttexport", description="TT Excel রিপোর্ট"),
-                BotCommand(command="ttsite", description="সাইট কোড দিয়ে TT খোঁজ"),
-                BotCommand(command="ttmanual", description="Manual TT যোগ"),
-                BotCommand(command="ttdownload", description="TT Tracker ডাউনলোড"),
-            ]
+                BotCommand(
+                    command=command.command,
+                    description=translate_text(command.description, "en"),
+                )
+                for command in commands
+            ],
+            language_code="en",
         )
         await dispatcher.start_polling(bot)
     finally:

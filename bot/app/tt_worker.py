@@ -15,6 +15,7 @@ from app.database import (
     BANGLADESH_TIMEZONE,
     get_admin_notification_chats,
     find_whatsapp_employee,
+    get_user_language,
     ingest_tt_records,
     initialize_database,
     mark_metro_tt_completed,
@@ -27,6 +28,7 @@ from app.keyboards import keyboard
 from app.tt_parser import format_tt_notification, parse_tt_message
 from app.tt_extractor import extract_message, is_explicit_completion
 from app.tt_reporting import generate_tt_tracker
+from app.localization import translate_markup, translate_text
 
 
 logger = logging.getLogger("operation.tt_worker")
@@ -76,10 +78,11 @@ async def _notify_admins(text: str, chat_ids: list[int], token: str) -> list[int
     async with Bot(token=token) as bot:
         for chat_id in chat_ids:
             try:
+                language = get_user_language(chat_id)
                 await bot.send_message(
                     chat_id=chat_id,
-                    text=text,
-                    reply_markup=keyboard(),
+                    text=translate_text(text, language),
+                    reply_markup=translate_markup(keyboard(), language),
                 )
             except TelegramAPIError:
                 logger.exception("Telegram Admin notification failed for a chat.")

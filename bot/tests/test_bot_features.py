@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -11,23 +12,30 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from aiogram.methods import EditMessageText, SendMessage
+from aiogram.methods import SendMessage
 from aiogram.types import Chat, Message
 from app import attendance_worker, config, database, employee_sync_worker, tt_worker
 from app import tt_tracking_worker
 from app import tt_extractor
 from app import whatsapp_qr
+from app.localization import (
+    LocalizationRequestMiddleware,
+    translate_button_input,
+    translate_markup,
+    translate_text,
+)
 from app.config import Settings
 from app.keyboards import (
     attendance_keyboard,
     employee_list_keyboard,
     home_keyboard,
     master_admin_keyboard,
+    normal_admin_keyboard,
     tt_keyboard,
     tt_list_keyboard,
 )
 from app.main import (
-    ScreenReplacementMiddleware,
+    BotMessageMiddleware,
     decorate_bot_text,
     employee_dot,
     haversine_km,
@@ -147,6 +155,18 @@ class BotFeatureTests(unittest.TestCase):
         with patch.object(whatsapp_qr, "BRIDGE_STATUS_PATH", status_path):
             self.assertEqual(whatsapp_qr.load_whatsapp_qr(), ("connected", None))
 
+    def test_whatsapp_qr_reports_bridge_startup_and_disconnect_states(self) -> None:
+        status_path = Path(self.temp_dir.name) / "whatsapp-status.json"
+
+        with patch.object(whatsapp_qr, "BRIDGE_STATUS_PATH", status_path):
+            for status in ("starting", "disconnected"):
+                with self.subTest(status=status):
+                    status_path.write_text(
+                        json.dumps({"status": status}),
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(whatsapp_qr.load_whatsapp_qr(), (status, None))
+
     def test_dashboard_counts_and_employee_deactivation(self) -> None:
         self.assertEqual(database.dashboard_counts(), (0, 0, 0))
         database.add_employee("EMP001", "Test Employee")
@@ -177,16 +197,19 @@ class BotFeatureTests(unittest.TestCase):
         database.register_admin_notification_chat(12345, 67890)
         self.assertEqual(database.get_admin_notification_chats(), [67890])
 
-    def test_bot_screens_edit_existing_message_and_add_helpful_icon(self) -> None:
+    def test_bot_messages_keep_history_and_add_helpful_icon(self) -> None:
         self.assertEqual(decorate_bot_text("আবার চেষ্টা করুন"), "ℹ️ আবার চেষ্টা করুন")
         self.assertEqual(decorate_bot_text("📍 Site"), "📍 Site")
-        middleware = ScreenReplacementMiddleware()
+        middleware = BotMessageMiddleware()
         calls = []
+        next_message_id = 14
 
         async def make_request(_bot, method):
+            nonlocal next_message_id
             calls.append(method)
+            next_message_id += 1
             return Message(
-                message_id=15,
+                message_id=next_message_id,
                 date=datetime.now(timezone.utc),
                 chat=Chat(id=67890, type="private"),
                 text=getattr(method, "text", None),
@@ -215,10 +238,57 @@ class BotFeatureTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(first.message_id, second.message_id)
+        self.assertNotEqual(first.message_id, second.message_id)
         self.assertIsInstance(calls[0], SendMessage)
-        self.assertIsInstance(calls[1], EditMessageText)
+        self.assertIsInstance(calls[1], SendMessage)
+        self.assertEqual(calls[0].text, "ℹ️ প্রথম Screen")
         self.assertEqual(calls[1].text, "ℹ️ পরের Screen")
+
+    def test_english_language_translates_replies_and_buttons(self) -> None:
+        database.set_user_language(12345, "en")
+        self.assertEqual(
+            translate_text("Admin পাসওয়ার্ড লিখুন:", "en"),
+            "Enter the Admin password:",
+        )
+        self.assertEqual(
+            translate_text(
+                "WhatsApp bridge disconnected। Render logs-এ whatsapp-bridge process ও connection error দেখুন।",
+                "en",
+            ),
+            "WhatsApp bridge disconnected. Check the Render logs for the whatsapp-bridge process and connection errors.",
+        )
+        self.assertEqual(
+            translate_text("❌ পাওয়া যায় নাই: CTG518", "en"),
+            "❌ Not found: CTG518",
+        )
+        self.assertEqual(
+            translate_text("Admin পাসওয়ার্ড লিখুন:", "bn"),
+            "Admin পাসওয়ার্ড লিখুন:",
+        )
+        self.assertEqual(translate_button_input("📍 Sites"), "📍 সাইট")
+        self.assertEqual(translate_button_input("Bengali"), "বাংলা")
+
+        markup = translate_markup(normal_admin_keyboard(), "en")
+        labels = [button.text for row in markup.keyboard for button in row]
+        self.assertIn("📍 Sites", labels)
+        self.assertIn("📋 Work details", labels)
+        self.assertEqual(labels[-2:], ["⬅️ Back", "🏠 Home"])
+        self.assertFalse(any(re.search(r"[\u0980-\u09ff]", label) for label in labels))
+
+        calls = []
+
+        async def make_request(_bot, method):
+            calls.append(method)
+            return method
+
+        asyncio.run(
+            LocalizationRequestMiddleware()(
+                make_request,
+                None,
+                SendMessage(chat_id=12345, text="Master Admin পাসওয়ার্ড লিখুন:"),
+            )
+        )
+        self.assertEqual(calls[0].text, "Enter the Master Admin password:")
 
     def test_live_status_uses_duty_gps_and_update_age(self) -> None:
         database.add_employee("EMP001", "Test Employee")
@@ -390,7 +460,7 @@ class BotFeatureTests(unittest.TestCase):
                 [button.text for button in menu.keyboard[-1]],
                 ["⬅️ Back", "🏠 Home"],
             )
-        prompt = ScreenReplacementMiddleware._with_navigation(None)
+        prompt = BotMessageMiddleware._with_navigation(None)
         self.assertEqual(
             [button.text for button in prompt.keyboard[-1]],
             ["⬅️ Back", "🏠 Home"],
