@@ -3,6 +3,7 @@ services:
     name: operation
     runtime: docker
     plan: starter
+    numInstances: 1
     dockerfilePath: ./Dockerfile
     dockerContext: .
     autoDeployTrigger: commit
